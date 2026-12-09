@@ -308,6 +308,9 @@ importers:
       typescript:
         specifier: 5.8.2
         version: 5.8.2
+      vitest:
+        specifier: ^4.1.12
+        version: 4.1.12(@types/node@22.20.5)(@vitest/coverage-v8@4.1.12)(vite@7.3.1(@types/node@22.20.5)(jiti@2.7.0)(lightningcss@1.33.0)(tsx@4.23.15))
 
   packages/eslint-config:
     devDependencies:
@@ -6405,7 +6408,6 @@ snapshots:
       magic-string: 0.30.21
     optionalDependencies:
       vite: 7.3.1(@types/node@22.20.5)(jiti@2.7.0)(lightningcss@1.33.0)(tsx@4.23.15)
-    optional: true
 
   '@vitest/pretty-format@4.1.12':
     dependencies:
@@ -8920,7 +8922,6 @@ snapshots:
       jiti: 2.7.0
       lightningcss: 1.33.0
       tsx: 4.23.15
-    optional: true
 
   vitest@4.1.12(@types/node@20.19.43)(@vitest/coverage-v8@4.1.12)(vite@7.3.1(@types/node@20.19.43)(jiti@2.7.0)(lightningcss@1.33.0)(tsx@4.23.15)):
     dependencies:
@@ -8977,7 +8978,6 @@ snapshots:
       '@vitest/coverage-v8': 4.1.12(vitest@4.1.12)
     transitivePeerDependencies:
       - msw
-    optional: true
 
   which-boxed-primitive@1.1.1:
     dependencies:

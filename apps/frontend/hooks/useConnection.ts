@@ -3,7 +3,6 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import {
   SSEClientTransport,
   SSEClientTransportOptions,
-  SseError,
 } from "@modelcontextprotocol/sdk/client/sse.js";
 import {
   StreamableHTTPClientTransport,
@@ -38,6 +37,7 @@ import type * as z3 from "zod/v3";
 import type * as z4 from "zod/v4/core";
 
 import { SESSION_KEYS } from "@/lib/constants";
+import { isUnauthorizedError } from "@/lib/is-unauthorized-error";
 
 import { ConnectionStatus } from "../lib/constants";
 import { getAppUrl } from "../lib/env";
@@ -281,20 +281,9 @@ export function useConnection({
     }
   });
 
-  const is401Error = useMemoizedFn((error: unknown): boolean => {
-    return Boolean(
-      (error instanceof SseError && error.code === 401) ||
-      (error instanceof Error && error.message.includes("401")) ||
-      (error instanceof Error && error.message.includes("Unauthorized")) ||
-      // Handle fetch errors that might come from streamable HTTP
-      (error instanceof TypeError && error.message.includes("401")) ||
-      // Handle response errors
-      (error &&
-        typeof error === "object" &&
-        "status" in error &&
-        (error as { status: number }).status === 401),
-    );
-  });
+  const is401Error = useMemoizedFn((error: unknown): boolean =>
+    isUnauthorizedError(error),
+  );
 
   const isProxyAuthError = useMemoizedFn((error: unknown): boolean => {
     return (

@@ -21,6 +21,7 @@ const mocks = vi.hoisted(() => ({
   createServer: vi.fn(),
   stdioCtor: vi.fn(),
   httpCtor: vi.fn(),
+  httpStart: vi.fn(),
   sseCtor: vi.fn(),
   sseStart: vi.fn(),
 }));
@@ -95,7 +96,7 @@ vi.mock(
         mocks.httpCtor(url.toString());
       }
       async start() {
-        throw new Error("network disabled in tests");
+        return mocks.httpStart();
       }
     },
   }),
@@ -164,6 +165,7 @@ beforeEach(() => {
   mocks.findServer.mockReset();
   mocks.findNamespace.mockReset();
   mocks.sseStart.mockRejectedValue(new Error("network disabled in tests"));
+  mocks.httpStart.mockRejectedValue(new Error("network disabled in tests"));
   mocks.createServer.mockResolvedValue({
     // Like the real MCP server, connect() starts the web-app transport.
     server: {
@@ -297,6 +299,27 @@ describe("inspector proxy (/mcp-proxy/server)", () => {
     );
 
     expect(mocks.httpCtor).toHaveBeenCalledWith("https://upstream.example/mcp");
+  });
+
+  it("answers HTTP 401 when the streamable HTTP upstream rejects with 401", async () => {
+    const { StreamableHTTPError } =
+      await import("@modelcontextprotocol/sdk/client/streamableHttp.js");
+    mocks.httpStart.mockRejectedValue(
+      new StreamableHTTPError(401, "token requerido"),
+    );
+    mocks.findServer.mockResolvedValue(
+      sseServer({
+        type: "STREAMABLE_HTTP",
+        url: "https://upstream.example/mcp",
+      }),
+    );
+
+    const res = await post(
+      "/mcp-proxy/server/mcp?transportType=STREAMABLE_HTTP&mcpServerUuid=srv-own",
+      "alice",
+    );
+
+    expect(res.status).toBe(401);
   });
 
   it("connects SSE only to the stored url", async () => {
