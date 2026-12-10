@@ -164,10 +164,8 @@ describe("connectMetaMcpClient refresh-on-401", () => {
     await result?.cleanup();
   });
 
-  it("does not refresh when the connect error is not an unauthorized error", async () => {
+  it("does not refresh when the server has no refresh_token on file", async () => {
     mocks.connectPlan.push("fail401");
-    // Override: this connect plan entry throws code 401; instead verify the
-    // no-refresh-token gate by clearing tokens on the params.
     const params = serverParams();
     params.oauth_tokens = {
       access_token: "EXPIRED_AT",
@@ -179,5 +177,17 @@ describe("connectMetaMcpClient refresh-on-401", () => {
 
     expect(result).toBeUndefined();
     expect(mocks.tryRefresh).not.toHaveBeenCalled();
+  });
+
+  it("refreshes at most once per connect when the upstream keeps returning 401", async () => {
+    for (let i = 0; i < 20; i++) mocks.connectPlan.push("fail401");
+    mocks.tryRefresh.mockResolvedValue({
+      status: "refreshed",
+      tokens: { access_token: "A", token_type: "Bearer", refresh_token: "R" },
+    });
+
+    await connectMetaMcpClient(serverParams());
+
+    expect(mocks.tryRefresh).toHaveBeenCalledTimes(1);
   });
 });
