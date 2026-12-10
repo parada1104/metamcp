@@ -1,3 +1,5 @@
+import { SseError } from "@modelcontextprotocol/sdk/client/sse.js";
+import { StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import { isJSONRPCRequest } from "@modelcontextprotocol/sdk/types.js";
 
@@ -105,13 +107,20 @@ export default function mcpProxy({
 
       // Send error response back to client if it was a request (has id) and connection is still open
       if (isJSONRPCRequest(message) && !transportToClientClosed) {
+        const httpStatus =
+          error instanceof StreamableHTTPError || error instanceof SseError
+            ? error.code
+            : undefined;
         const errorResponse = {
           jsonrpc: "2.0" as const,
           id: message.id,
           error: {
             code: -32001,
             message: error.message,
-            data: error,
+            data:
+              typeof httpStatus === "number"
+                ? { code: httpStatus, status: httpStatus }
+                : error,
           },
         };
 

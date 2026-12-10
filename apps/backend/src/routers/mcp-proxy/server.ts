@@ -4,7 +4,10 @@ import {
   SSEClientTransport,
   SseError,
 } from "@modelcontextprotocol/sdk/client/sse.js";
-import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import {
+  StreamableHTTPClientTransport,
+  StreamableHTTPError,
+} from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { SSEServerTransport } from "@modelcontextprotocol/sdk/server/sse.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
@@ -400,7 +403,10 @@ serverRouter.post("/mcp", async (req, res) => {
           sendInspectorTargetNotFound(res);
           return;
         }
-        if (error instanceof SseError && error.code === 401) {
+        if (
+          (error instanceof SseError && error.code === 401) ||
+          (error instanceof StreamableHTTPError && error.code === 401)
+        ) {
           logger.error(
             "Received 401 Unauthorized from MCP server:",
             error.message,
