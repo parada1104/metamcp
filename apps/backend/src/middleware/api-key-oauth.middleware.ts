@@ -3,6 +3,7 @@ import express from "express";
 
 import logger from "@/utils/logger";
 
+import { oauthRepository } from "../db/repositories";
 import { ApiKeysRepository } from "../db/repositories/api-keys.repo";
 import {
   authRateLimiter,
@@ -53,7 +54,7 @@ function getBaseUrl(req: express.Request): string {
  */
 async function validateOAuthToken(
   token: string,
-  req: express.Request,
+  _req: express.Request,
 ): Promise<{
   valid: boolean;
   user_id?: string;
@@ -63,42 +64,19 @@ async function validateOAuthToken(
   try {
     // Check if this is our MCP OAuth token format
     if (token.startsWith("mcp_token_")) {
-      // For MCP tokens, use introspection endpoint to validate
-      // This allows us to check against the stored token data
+      // Validate against the token store in-process, with the same rules as
+      // /oauth/introspect. An HTTP self-call to APP_URL fails whenever APP_URL
+      // is not reachable from inside the container (e.g. host port != 12008).
       try {
-        const baseUrl = getBaseUrl(req);
-        const introspectUrl = new URL("/oauth/introspect", baseUrl);
-
-        const introspectRequest = new Request(introspectUrl.toString(), {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-          },
-          body: JSON.stringify({ token }),
-        });
-
-        const introspectResponse = await fetch(introspectRequest);
-
-        if (!introspectResponse.ok) {
-          return { valid: false, error: "Token introspection failed" };
-        }
-
-        const introspectData = (await introspectResponse.json()) as {
-          active?: boolean;
-          sub?: string;
-          scope?: string;
-        };
-
-        if (!introspectData.active) {
+        const tokenData = await oauthRepository.getAccessToken(token);
+        if (!tokenData || Date.now() > tokenData.expires_at.getTime()) {
           return { valid: false, error: "Token is not active" };
         }
 
         return {
           valid: true,
-          user_id: introspectData.sub,
-          scopes: introspectData.scope
-            ? introspectData.scope.split(" ")
-            : ["admin"],
+          user_id: tokenData.user_id,
+          scopes: tokenData.scope ? tokenData.scope.split(" ") : ["admin"],
         };
       } catch (error) {
         logger.error("Error introspecting MCP token:", error);
