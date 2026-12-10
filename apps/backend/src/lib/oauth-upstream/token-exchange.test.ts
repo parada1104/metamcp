@@ -483,4 +483,67 @@ describe("isUpstreamUnauthorizedError", () => {
       ),
     ).toBe(false);
   });
+
+  // SDK 1.32.2: StreamableHTTPError/SseError carry the HTTP status only in
+  // `.code`; the message is "Error POSTing to endpoint: <body>" with no
+  // "401" in it (streamableHttp.js / sse.js in the SDK dist). The connect
+  // loop's refresh-on-401 gate must see these.
+  it("classifies a StreamableHTTPError-shaped error (numeric code 401, no 401 in message) as auth error", () => {
+    const err = new Error(
+      "Streamable HTTP error: Error POSTing to endpoint: token requerido",
+    ) as Error & { code?: unknown };
+    err.name = "StreamableHTTPError";
+    err.code = 401;
+    expect(isUpstreamUnauthorizedError(err)).toBe(true);
+  });
+
+  it("classifies an SseError-shaped error (numeric code 401) as auth error", () => {
+    const err = new Error("SSE error: token requerido") as Error & {
+      code?: unknown;
+    };
+    err.name = "SseError";
+    err.code = 401;
+    expect(isUpstreamUnauthorizedError(err)).toBe(true);
+  });
+
+  it("classifies a duck-typed Error with numeric code 401 as auth error", () => {
+    const err = new Error(
+      "Error POSTing to endpoint: token requerido",
+    ) as Error & {
+      code?: unknown;
+    };
+    err.code = 401;
+    expect(isUpstreamUnauthorizedError(err)).toBe(true);
+  });
+
+  it("classifies code 403 + invalid_token envelope in the body (no 403 in message) as auth error", () => {
+    const err = new Error(
+      'Streamable HTTP error: Error POSTing to endpoint: {"error":"invalid_token","error_description":"token inválido, vencido o revocado"}',
+    ) as Error & { code?: unknown };
+    err.name = "StreamableHTTPError";
+    err.code = 403;
+    expect(isUpstreamUnauthorizedError(err)).toBe(true);
+  });
+
+  it("does NOT classify a bare code 403 (no OAuth envelope in body) as auth error", () => {
+    const err = new Error(
+      "Streamable HTTP error: Error POSTing to endpoint: Forbidden",
+    ) as Error & { code?: unknown };
+    err.name = "StreamableHTTPError";
+    err.code = 403;
+    expect(isUpstreamUnauthorizedError(err)).toBe(false);
+  });
+
+  it("does NOT classify non-401 numeric codes or a string code as auth error", () => {
+    const err500 = new Error("Error POSTing to endpoint: boom") as Error & {
+      code?: unknown;
+    };
+    err500.code = 500;
+    expect(isUpstreamUnauthorizedError(err500)).toBe(false);
+    const errStr = new Error("Error POSTing to endpoint: boom") as Error & {
+      code?: unknown;
+    };
+    errStr.code = "401";
+    expect(isUpstreamUnauthorizedError(errStr)).toBe(false);
+  });
 });

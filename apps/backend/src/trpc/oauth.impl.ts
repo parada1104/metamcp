@@ -15,6 +15,7 @@ import logger from "@/utils/logger";
 
 import {
   mcpServersRepository,
+  namespaceMappingsRepository,
   oauthSessionsRepository,
 } from "../db/repositories";
 import { OAuthSessionsSerializer } from "../db/serializers";
@@ -23,6 +24,10 @@ import {
   canReadResource,
   canViewResourceSecrets,
 } from "../lib/access-control";
+import { mcpServerPool } from "../lib/metamcp/mcp-server-pool";
+import { clearOverrideCache } from "../lib/metamcp/metamcp-middleware/tool-overrides.functional";
+import { metaMcpServerPool } from "../lib/metamcp/metamcp-server-pool";
+import { convertDbServerToParams } from "../lib/metamcp/utils";
 import { tryRefreshUpstreamTokens } from "../lib/oauth-upstream/refresh-on-401";
 import {
   discoverAuthorizationServerMetadata,
@@ -123,6 +128,66 @@ async function resolveOwnedServerUrl(
     };
   }
   return { ok: true, url: server.url };
+}
+
+// Pooled sessions are built from ServerParameters captured at creation time,
+// so a session opened before OAuth tokens existed keeps calling the upstream
+// without a token. After tokens change, rebuild them exactly like the
+// mcp-servers update handler does. Failures are logged, never propagated:
+// session bookkeeping must not turn a successful exchange into a failure.
+async function refreshPooledSessionsAfterTokenChange(
+  serverUuid: string,
+): Promise<void> {
+  try {
+    const server = await mcpServersRepository.findByUuid(serverUuid);
+    if (!server) return;
+
+    const serverParams = await convertDbServerToParams(server);
+    if (serverParams) {
+      mcpServerPool
+        .invalidateIdleSession(serverUuid, serverParams)
+        .then(() => {
+          logger.info(
+            `Invalidated and refreshed idle session after OAuth token change: ${server.name} (${serverUuid})`,
+          );
+        })
+        .catch((error) => {
+          logger.error(
+            `Error invalidating idle session after OAuth token change for ${server.name} (${serverUuid}):`,
+            error,
+          );
+        });
+    }
+
+    const affectedNamespaceUuids =
+      await namespaceMappingsRepository.findNamespacesByServerUuid(serverUuid);
+    if (affectedNamespaceUuids.length > 0) {
+      metaMcpServerPool
+        .invalidateIdleServers(affectedNamespaceUuids)
+        .catch((error) => {
+          logger.error(
+            `Error invalidating idle MetaMCP servers after OAuth token change for ${serverUuid}:`,
+            error,
+          );
+        });
+      metaMcpServerPool
+        .invalidateOpenApiSessions(affectedNamespaceUuids)
+        .catch((error) => {
+          logger.error(
+            `Error invalidating OpenAPI sessions after OAuth token change for ${serverUuid}:`,
+            error,
+          );
+        });
+      affectedNamespaceUuids.forEach((namespaceUuid) => {
+        clearOverrideCache(namespaceUuid);
+      });
+    }
+  } catch (error) {
+    logger.error(
+      `[oauth] failed to refresh pooled sessions after token change for ${serverUuid}:`,
+      error,
+    );
+  }
 }
 
 export const oauthImplementations = {
@@ -434,6 +499,8 @@ export const oauthImplementations = {
         `refresh_token=${redactToken(tokens.refresh_token)}`,
     );
 
+    await refreshPooledSessionsAfterTokenChange(input.mcp_server_uuid);
+
     return {
       success: true as const,
       message: "OAuth tokens persisted",
@@ -469,6 +536,7 @@ export const oauthImplementations = {
 
     switch (result.status) {
       case "refreshed":
+        await refreshPooledSessionsAfterTokenChange(input.mcp_server_uuid);
         return { success: true as const, message: "OAuth tokens refreshed" };
       case "no_session":
         return {

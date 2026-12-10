@@ -326,7 +326,8 @@ const INVALID_TOKEN_OAUTH_ERROR_CODES = [
 // Best-effort: classify an error from `client.connect(transport)` as a
 // case worth attempting a token refresh for.
 //
-// 401 / `UnauthorizedError` are always classified as auth errors.
+// 401 / `UnauthorizedError` / numeric `.code` 401 (SDK transport errors)
+// are always classified as auth errors.
 //
 // 403 is classified as an auth error ONLY when the response body matches
 // an OAuth error envelope with one of the codes above, or when the SDK's
@@ -347,9 +348,17 @@ export function isUpstreamUnauthorizedError(error: unknown): boolean {
 
   const message = error.message;
 
+  // SDK transport errors (StreamableHTTPError / SseError) carry the HTTP
+  // status only in a numeric `.code`; since SDK 1.32 the message is
+  // "Error POSTing to endpoint: <body>" with no "401" in it.
+  const code = (error as { code?: unknown }).code;
+  if (code === 401) return true;
+
   if (/\b401\b|unauthorized/i.test(message)) return true;
 
-  if (/\b403\b/.test(message)) {
+  // The WWW-Authenticate header is not in the SDK error message, so a 403
+  // only counts when the OAuth error envelope (or header hint) is present.
+  if (/\b403\b/.test(message) || code === 403) {
     const codes = INVALID_TOKEN_OAUTH_ERROR_CODES.join("|");
     const oauthEnvelope = new RegExp(`"error"\\s*:\\s*"(?:${codes})"`);
     if (oauthEnvelope.test(message)) return true;

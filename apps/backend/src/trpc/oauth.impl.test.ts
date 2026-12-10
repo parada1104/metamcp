@@ -17,6 +17,37 @@ vi.mock("../db/repositories", () => ({
   mcpServersRepository: {
     findByUuid: vi.fn(),
   },
+  namespaceMappingsRepository: {
+    findNamespacesByServerUuid: vi.fn(async () => []),
+  },
+}));
+
+// Pool invalidation after a successful token exchange/refresh: same
+// mechanism mcp-servers update uses. Mocked so tests assert the calls
+// without real upstream connections.
+vi.mock("../lib/metamcp/mcp-server-pool", () => ({
+  mcpServerPool: {
+    invalidateIdleSession: vi.fn(async () => undefined),
+  },
+}));
+vi.mock("../lib/metamcp/metamcp-server-pool", () => ({
+  metaMcpServerPool: {
+    invalidateIdleServers: vi.fn(async () => undefined),
+    invalidateOpenApiSessions: vi.fn(async () => undefined),
+  },
+}));
+vi.mock("../lib/metamcp/metamcp-middleware/tool-overrides.functional", () => ({
+  clearOverrideCache: vi.fn(),
+}));
+vi.mock("../lib/metamcp/utils", () => ({
+  convertDbServerToParams: vi.fn(async (server: { uuid: string }) => ({
+    uuid: server.uuid,
+    oauth_tokens: {
+      access_token: "AT_persisted",
+      token_type: "Bearer",
+      refresh_token: "RT_persisted",
+    },
+  })),
 }));
 
 // Logger writes to stdout otherwise.
@@ -833,5 +864,252 @@ describe("exchangeToken state CSRF validation", () => {
         expected_state: "the-csrf-nonce",
       }),
     );
+  });
+});
+
+// After a successful exchange (or tRPC refresh) the tokens in DB are new
+// but any pre-existing idle/namespace sessions were built from params
+// without them ("token requerido" every minute). exchangeToken must
+// invalidate/refresh those sessions exactly like mcp-servers update does.
+describe("session invalidation after successful token exchange/refresh", () => {
+  const SERVER_UUID = "00000000-0000-0000-0000-0000000000bb";
+  const USER_ID = "user-1";
+  const NAMESPACE_UUID = "00000000-0000-0000-0000-0000000000cc";
+
+  beforeEach(() => {
+    process.env.APP_URL = "https://metamcp.example.com";
+    vi.clearAllMocks();
+  });
+  afterEach(() => {
+    process.env.APP_URL = ORIGINAL_APP_URL;
+  });
+
+  const loadAll = async () => {
+    const repos = await import("../db/repositories");
+    const impl = await import("./oauth.impl");
+    const pool = await import("../lib/metamcp/mcp-server-pool");
+    const metaPool = await import("../lib/metamcp/metamcp-server-pool");
+    const overrides =
+      await import("../lib/metamcp/metamcp-middleware/tool-overrides.functional");
+    const utils = await import("../lib/metamcp/utils");
+    return {
+      oauthImplementations: impl.oauthImplementations,
+      findByMcpServerUuid: repos.oauthSessionsRepository
+        .findByMcpServerUuid as ReturnType<typeof vi.fn>,
+      upsert: repos.oauthSessionsRepository.upsert as ReturnType<typeof vi.fn>,
+      clearExpectedState: repos.oauthSessionsRepository
+        .clearExpectedState as ReturnType<typeof vi.fn>,
+      findServerByUuid: repos.mcpServersRepository.findByUuid as ReturnType<
+        typeof vi.fn
+      >,
+      findNamespacesByServerUuid: repos.namespaceMappingsRepository
+        .findNamespacesByServerUuid as ReturnType<typeof vi.fn>,
+      invalidateIdleSession: pool.mcpServerPool
+        .invalidateIdleSession as ReturnType<typeof vi.fn>,
+      invalidateIdleServers: metaPool.metaMcpServerPool
+        .invalidateIdleServers as ReturnType<typeof vi.fn>,
+      invalidateOpenApiSessions: metaPool.metaMcpServerPool
+        .invalidateOpenApiSessions as ReturnType<typeof vi.fn>,
+      clearOverrideCache: overrides.clearOverrideCache as ReturnType<
+        typeof vi.fn
+      >,
+      convertDbServerToParams: utils.convertDbServerToParams as ReturnType<
+        typeof vi.fn
+      >,
+    };
+  };
+
+  const ownedServer = (uuid: string, url: string) => ({
+    uuid,
+    name: "test-server",
+    type: "STREAMABLE_HTTP" as const,
+    url,
+    user_id: "user-1",
+    description: null,
+    command: null,
+    args: [] as string[],
+    env: {},
+    error_status: "NONE" as const,
+    created_at: new Date(),
+    bearerToken: null,
+    headers: {},
+  });
+
+  const exchangeSession = {
+    mcp_server_uuid: SERVER_UUID,
+    code_verifier: "v",
+    client_information: {
+      client_id: "c",
+      token_endpoint: "https://upstream.example.com/token",
+    },
+    tokens: null,
+    expected_state: null,
+  };
+
+  const tokenFetchOk = async (url: string) => {
+    if (url.includes("/.well-known/"))
+      return new Response("nope", { status: 404 });
+    return new Response(
+      JSON.stringify({
+        access_token: "AT_new",
+        token_type: "Bearer",
+        refresh_token: "RT_new",
+      }),
+      { status: 200, headers: { "Content-Type": "application/json" } },
+    );
+  };
+
+  it("exchangeToken success invalidates the idle session and every namespace containing the server", async () => {
+    const m = await loadAll();
+    m.findServerByUuid.mockResolvedValue(
+      ownedServer(SERVER_UUID, "https://upstream.example.com/mcp"),
+    );
+    m.findByMcpServerUuid.mockResolvedValue(exchangeSession);
+    m.upsert.mockResolvedValue({});
+    m.clearExpectedState.mockResolvedValue({});
+    m.findNamespacesByServerUuid.mockResolvedValue([NAMESPACE_UUID]);
+    m.convertDbServerToParams.mockResolvedValue({
+      uuid: SERVER_UUID,
+      oauth_tokens: {
+        access_token: "AT_new",
+        token_type: "Bearer",
+        refresh_token: "RT_new",
+      },
+    });
+
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation(tokenFetchOk as unknown as typeof fetch);
+
+    const result = await m.oauthImplementations.exchangeToken(
+      { mcp_server_uuid: SERVER_UUID, code: "C" },
+      USER_ID,
+    );
+
+    expect(result.success).toBe(true);
+    expect(m.invalidateIdleSession).toHaveBeenCalledWith(
+      SERVER_UUID,
+      expect.objectContaining({
+        oauth_tokens: expect.objectContaining({ access_token: "AT_new" }),
+      }),
+    );
+    expect(m.findNamespacesByServerUuid).toHaveBeenCalledWith(SERVER_UUID);
+    expect(m.invalidateIdleServers).toHaveBeenCalledWith([NAMESPACE_UUID]);
+    expect(m.invalidateOpenApiSessions).toHaveBeenCalledWith([NAMESPACE_UUID]);
+    expect(m.clearOverrideCache).toHaveBeenCalledWith(NAMESPACE_UUID);
+    fetchSpy.mockRestore();
+  });
+
+  it("exchangeToken upstream failure does NOT invalidate sessions", async () => {
+    const m = await loadAll();
+    m.findServerByUuid.mockResolvedValue(
+      ownedServer(SERVER_UUID, "https://upstream.example.com/mcp"),
+    );
+    m.findByMcpServerUuid.mockResolvedValue(exchangeSession);
+    m.findNamespacesByServerUuid.mockResolvedValue([NAMESPACE_UUID]);
+
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation(async (url) => {
+        const urlStr = typeof url === "string" ? url : (url as URL).toString();
+        if (urlStr.includes("/.well-known/")) {
+          return new Response("nope", { status: 404 });
+        }
+        return new Response(JSON.stringify({ error: "invalid_grant" }), {
+          status: 400,
+          headers: { "Content-Type": "application/json" },
+        });
+      });
+
+    const result = await m.oauthImplementations.exchangeToken(
+      { mcp_server_uuid: SERVER_UUID, code: "C" },
+      USER_ID,
+    );
+
+    expect(result.success).toBe(false);
+    expect(m.invalidateIdleSession).not.toHaveBeenCalled();
+    expect(m.invalidateIdleServers).not.toHaveBeenCalled();
+    fetchSpy.mockRestore();
+  });
+
+  it("a failing session refresh after exchange still returns success", async () => {
+    const m = await loadAll();
+    m.findServerByUuid.mockResolvedValue(
+      ownedServer(SERVER_UUID, "https://upstream.example.com/mcp"),
+    );
+    m.findByMcpServerUuid.mockResolvedValue(exchangeSession);
+    m.upsert.mockResolvedValue({});
+    m.clearExpectedState.mockResolvedValue({});
+    m.convertDbServerToParams.mockRejectedValue(new Error("pool boom"));
+
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation(tokenFetchOk as unknown as typeof fetch);
+
+    const result = await m.oauthImplementations.exchangeToken(
+      { mcp_server_uuid: SERVER_UUID, code: "C" },
+      USER_ID,
+    );
+
+    expect(result.success).toBe(true);
+    fetchSpy.mockRestore();
+  });
+
+  it("refreshToken success also invalidates sessions", async () => {
+    const m = await loadAll();
+    m.findServerByUuid.mockResolvedValue(
+      ownedServer(SERVER_UUID, "https://upstream.example.com/mcp"),
+    );
+    m.findByMcpServerUuid.mockResolvedValue({
+      mcp_server_uuid: SERVER_UUID,
+      client_information: {
+        client_id: "c",
+        token_endpoint: "https://upstream.example.com/token",
+      },
+      tokens: {
+        access_token: "OLD",
+        token_type: "Bearer",
+        refresh_token: "RT_old",
+      },
+    });
+    m.upsert.mockResolvedValue({});
+    m.findNamespacesByServerUuid.mockResolvedValue([NAMESPACE_UUID]);
+    m.convertDbServerToParams.mockResolvedValue({
+      uuid: SERVER_UUID,
+      oauth_tokens: { access_token: "AT_refreshed", token_type: "Bearer" },
+    });
+
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation(async (url) => {
+        const urlStr = typeof url === "string" ? url : (url as URL).toString();
+        if (urlStr.includes("/.well-known/")) {
+          return new Response("nope", { status: 404 });
+        }
+        return new Response(
+          JSON.stringify({
+            access_token: "AT_refreshed",
+            token_type: "Bearer",
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      });
+
+    const result = await m.oauthImplementations.refreshToken(
+      { mcp_server_uuid: SERVER_UUID },
+      USER_ID,
+    );
+
+    expect(result.success).toBe(true);
+    expect(m.invalidateIdleSession).toHaveBeenCalledWith(
+      SERVER_UUID,
+      expect.objectContaining({
+        oauth_tokens: expect.objectContaining({
+          access_token: "AT_refreshed",
+        }),
+      }),
+    );
+    expect(m.invalidateIdleServers).toHaveBeenCalledWith([NAMESPACE_UUID]);
+    fetchSpy.mockRestore();
   });
 });
