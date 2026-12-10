@@ -174,6 +174,9 @@ export const connectMetaMcpClient = async (
   );
   let count = 0;
   let retry = true;
+  // One refresh per connect: an upstream that keeps rejecting fresh tokens
+  // must not burn rotating refresh_tokens in a tight loop.
+  let refreshedThisConnect = false;
 
   logger.info(
     `Connecting to server ${serverParams.name} (${serverParams.uuid}) with max attempts: ${maxAttempts}`,
@@ -356,9 +359,11 @@ export const connectMetaMcpClient = async (
       //    we fall through.
       if (
         isHttpServer &&
+        !refreshedThisConnect &&
         serverParams.oauth_tokens?.refresh_token &&
         isUpstreamUnauthorizedError(error)
       ) {
+        refreshedThisConnect = true;
         try {
           const refresh = await tryRefreshUpstreamTokens(serverParams);
           if (refresh.status === "refreshed" && refresh.tokens) {
