@@ -174,6 +174,7 @@ async function discoverProtectedResourceMetadata(
     new URL("/.well-known/oauth-protected-resource", parsed.origin),
   );
 
+  let lastNon404Status: number | undefined;
   for (const candidate of candidates) {
     const result = await fetchJsonObject(
       candidate,
@@ -183,6 +184,17 @@ async function discoverProtectedResourceMetadata(
     if (result.kind === "ok") {
       return result.data as OAuthProtectedResourceMetadata;
     }
+    if (result.kind === "not_ok" && result.status !== 404) {
+      lastNon404Status = result.status;
+    }
+  }
+
+  if (lastNon404Status !== undefined) {
+    throw new UpstreamAuthorizationInitError({
+      code: "discovery_failed",
+      upstreamStatus: lastNon404Status,
+      message: `Upstream protected resource metadata discovery failed with HTTP ${lastNon404Status}`,
+    });
   }
 
   return null;
@@ -388,11 +400,12 @@ export interface InitiateUpstreamOAuthAuthorizationResult {
   registeredNewClient: boolean;
 }
 
-// Discovery helper for token exchange / refresh: keeps the legacy direct
-// `/.well-known/oauth-authorization-server` probe first, and falls back to
-// RFC 9728 Protected Resource Metadata + RFC 8414/OIDC discovery only when
-// the legacy probe returned null and no explicit `token_endpoint` is already
-// stored on `client_information`.
+// Discovery helper for token exchange / refresh: when an explicit
+// `client_information.token_endpoint` is configured, keeps the legacy direct
+// `/.well-known/oauth-authorization-server` probe only. Otherwise probes RFC
+// 9728 Protected Resource Metadata + RFC 8414/OIDC discovery first so an
+// external authorization server advertised via PRM wins even when the resource
+// server also serves legacy root metadata, falling back to `legacyDiscover`.
 export async function discoverMetadataForTokenEndpoint(args: {
   serverUrl: string;
   clientInformation: Record<string, unknown> | null | undefined;
@@ -400,28 +413,31 @@ export async function discoverMetadataForTokenEndpoint(args: {
     serverUrl: string,
   ) => Promise<OAuthAuthorizationServerMetadata | null>;
   contextLabel: string;
+  fetchImpl?: typeof fetch;
 }): Promise<OAuthAuthorizationServerMetadata | null> {
-  const discovered = await args.legacyDiscover(args.serverUrl);
-  if (discovered) return discovered;
-
   const hasExplicitTokenEndpoint =
     typeof args.clientInformation?.token_endpoint === "string" &&
     args.clientInformation.token_endpoint.length > 0;
-  if (hasExplicitTokenEndpoint) return null;
+  if (hasExplicitTokenEndpoint) {
+    return args.legacyDiscover(args.serverUrl);
+  }
 
   try {
-    const info = await discoverOAuthServerInfo(args.serverUrl);
-    return info.authorizationServerMetadata;
+    const info = await discoverOAuthServerInfo(args.serverUrl, args.fetchImpl);
+    if (info.authorizationServerMetadata) {
+      return info.authorizationServerMetadata;
+    }
   } catch (discoveryError) {
     logger.warn(
-      `[oauth] RFC 9728 discovery fallback failed during ${args.contextLabel}: ${
+      `[oauth] RFC 9728 discovery failed during ${args.contextLabel}: ${
         discoveryError instanceof Error
           ? discoveryError.message
           : String(discoveryError)
       }`,
     );
-    return null;
   }
+
+  return args.legacyDiscover(args.serverUrl);
 }
 
 function nonEmptyString(value: unknown): string | undefined {
@@ -457,8 +473,9 @@ function validateServerCapabilities(
 }
 
 // RFC 8707 resource indicator (MCP spec): only include when PRM is present,
-// validate it against the MCP server URL, and emit the metadata value
-// verbatim so pathless indicators do not gain a trailing slash.
+// validate HTTP(S) without fragment (RFC 8707 §2) against the MCP server URL,
+// and emit the metadata value verbatim so pathless indicators do not gain a
+// trailing slash.
 function resolveResourceIndicator(
   serverUrl: string,
   resourceMetadata: OAuthProtectedResourceMetadata | null,
@@ -468,17 +485,24 @@ function resolveResourceIndicator(
 
   let allowed = false;
   try {
-    allowed = checkResourceAllowed({
-      requestedResource: resourceUrlFromServerUrl(serverUrl),
-      configuredResource,
-    });
+    const parsedResource = new URL(configuredResource);
+    const isHttp =
+      parsedResource.protocol === "http:" ||
+      parsedResource.protocol === "https:";
+    // RFC 8707 §2: resource URIs MUST NOT include a fragment component.
+    if (isHttp && parsedResource.hash === "") {
+      allowed = checkResourceAllowed({
+        requestedResource: resourceUrlFromServerUrl(serverUrl),
+        configuredResource,
+      });
+    }
   } catch {
     allowed = false;
   }
   if (!allowed) {
     throw new UpstreamAuthorizationInitError({
       code: "invalid_resource_metadata",
-      message: `Protected resource "${configuredResource}" does not match MCP server URL`,
+      message: `Protected resource "${configuredResource}" is invalid or does not match MCP server URL`,
     });
   }
   return configuredResource;
@@ -597,6 +621,7 @@ export async function initiateUpstreamOAuthAuthorization(
   input: InitiateUpstreamOAuthAuthorizationInput,
 ): Promise<InitiateUpstreamOAuthAuthorizationResult> {
   const fetchImpl = input.fetchImpl ?? fetch;
+  assertHttpUrl(input.redirectUri, "redirect_uri");
 
   const {
     authorizationServerUrl,

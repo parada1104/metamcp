@@ -1,12 +1,15 @@
 import { createHash } from "node:crypto";
 
+import { StartOAuthAuthorizationRequestSchema } from "@repo/zod-types";
 import { describe, expect, it, vi } from "vitest";
 
 import {
+  discoverMetadataForTokenEndpoint,
   discoverOAuthServerInfo,
   initiateUpstreamOAuthAuthorization,
   UpstreamAuthorizationInitError,
 } from "./authorization-init";
+import { resolveTokenEndpoint } from "./token-exchange";
 
 type FetchImpl = typeof fetch;
 
@@ -543,5 +546,110 @@ describe("initiateUpstreamOAuthAuthorization", () => {
       name: "UpstreamAuthorizationInitError",
       code: "invalid_resource_metadata",
     });
+  });
+
+  it("rejects unexpected URL fields in StartOAuthAuthorizationRequestSchema", () => {
+    const mcp_server_uuid = "123e4567-e89b-42d3-a456-426614174000";
+    expect(
+      StartOAuthAuthorizationRequestSchema.safeParse({ mcp_server_uuid })
+        .success,
+    ).toBe(true);
+    expect(
+      StartOAuthAuthorizationRequestSchema.safeParse({
+        mcp_server_uuid,
+        serverUrl: "https://attacker.example/mcp",
+      }).success,
+    ).toBe(false);
+  });
+
+  it("retains a PRM 403 error instead of silently swallowing it", async () => {
+    const fetchImpl = vi.fn<FetchImpl>(async (url) => {
+      const status = String(url).includes("oauth-protected-resource")
+        ? 403
+        : 404;
+      return textResponse(status, "forbidden");
+    });
+
+    await expect(
+      initiateUpstreamOAuthAuthorization({
+        serverUrl: "https://mcp.example.com/v1/mcp",
+        redirectUri: REDIRECT_URI,
+        existingClientInformation: { client_id: "pre-reg" },
+        fetchImpl,
+      }),
+    ).rejects.toMatchObject({
+      name: "UpstreamAuthorizationInitError",
+      code: "discovery_failed",
+      upstreamStatus: 403,
+    });
+  });
+
+  it("rejects a fragment component in an RFC 8707 resource indicator", async () => {
+    const fetchImpl = vi.fn<FetchImpl>(async (url) => {
+      if (String(url).includes("oauth-protected-resource")) {
+        return jsonResponse(200, {
+          resource: "https://mcp.example.com/v1/mcp#fragment",
+          authorization_servers: ["https://auth.example.com"],
+        });
+      }
+      return jsonResponse(200, {
+        issuer: "https://auth.example.com",
+        authorization_endpoint: "https://auth.example.com/authorize",
+        token_endpoint: "https://auth.example.com/token",
+        response_types_supported: ["code"],
+      });
+    });
+
+    await expect(
+      initiateUpstreamOAuthAuthorization({
+        serverUrl: "https://mcp.example.com/v1/mcp",
+        redirectUri: REDIRECT_URI,
+        existingClientInformation: { client_id: "pre-reg" },
+        fetchImpl,
+      }),
+    ).rejects.toMatchObject({
+      name: "UpstreamAuthorizationInitError",
+      code: "invalid_resource_metadata",
+    });
+  });
+
+  it("prefers external PRM authorization server over legacy root AS metadata during token discovery", async () => {
+    const serverUrl = "https://mcp.example.com/v1/mcp";
+    const issuer = "https://issuer.example.com";
+    const fetchImpl = vi.fn<FetchImpl>(async (url) => {
+      if (String(url).includes("oauth-protected-resource")) {
+        return jsonResponse(200, {
+          resource: serverUrl,
+          authorization_servers: [issuer],
+        });
+      }
+      return jsonResponse(200, {
+        issuer,
+        authorization_endpoint: `${issuer}/authorize`,
+        token_endpoint: `${issuer}/token`,
+        response_types_supported: ["code"],
+      });
+    });
+
+    const { clientInformation } = await initiateUpstreamOAuthAuthorization({
+      serverUrl,
+      redirectUri: REDIRECT_URI,
+      existingClientInformation: { client_id: "pre-reg" },
+      fetchImpl,
+    });
+
+    const discovered = await discoverMetadataForTokenEndpoint({
+      serverUrl,
+      clientInformation,
+      legacyDiscover: async () => ({
+        token_endpoint: "https://mcp.example.com/legacy-token",
+      }),
+      contextLabel: "test",
+      fetchImpl,
+    });
+
+    expect(
+      resolveTokenEndpoint({ clientInformation, discovered, serverUrl }),
+    ).toBe(`${issuer}/token`);
   });
 });

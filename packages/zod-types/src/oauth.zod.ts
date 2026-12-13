@@ -256,9 +256,11 @@ export const RefreshOAuthTokenResponseSchema = z.union([
 // `ExchangeOAuthTokenRequestSchema`, the upstream URL is NEVER accepted from
 // the caller — it is resolved server-side from the `mcp_servers` row to
 // prevent SSRF.
-export const StartOAuthAuthorizationRequestSchema = z.object({
-  mcp_server_uuid: z.string().uuid(),
-});
+export const StartOAuthAuthorizationRequestSchema = z
+  .object({
+    mcp_server_uuid: z.string().uuid(),
+  })
+  .strict();
 
 export const StartOAuthAuthorizationResponseSchema = z.union([
   z.object({
