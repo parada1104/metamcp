@@ -24,6 +24,7 @@ import { ServerParameters } from "@repo/zod-types";
 
 import { oauthSessionsRepository } from "../../db/repositories";
 import logger from "../../utils/logger";
+import { discoverMetadataForTokenEndpoint } from "./authorization-init";
 import {
   discoverAuthorizationServerMetadata,
   OAuthTokens,
@@ -112,9 +113,12 @@ async function doRefresh(
       ? (clientInformation.client_secret as string)
       : undefined;
 
-  const discovered = await discoverAuthorizationServerMetadata(
-    serverParams.url,
-  );
+  const discovered = await discoverMetadataForTokenEndpoint({
+    serverUrl: serverParams.url,
+    clientInformation,
+    legacyDiscover: discoverAuthorizationServerMetadata,
+    contextLabel: `refresh (server=${serverParams.uuid})`,
+  });
   const tokenEndpoint = resolveTokenEndpoint({
     clientInformation,
     discovered,

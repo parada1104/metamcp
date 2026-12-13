@@ -280,6 +280,54 @@ describe("oauth.get / oauth.upsert ownership (finding 1)", () => {
     expect(result.success).toBe(true);
     expect(mocks.oauthSession.upsert).toHaveBeenCalled();
   });
+
+  it("rejects startAuthorization on a public server by a non-admin in multi-tenant mode", async () => {
+    enableMultiTenant();
+    mocks.server.findByUuid.mockResolvedValue(server(null));
+
+    const result = await oauthImplementations.startAuthorization(
+      { mcp_server_uuid: SERVER_UUID },
+      OTHER,
+    );
+
+    expect(result).toMatchObject({
+      success: false,
+      error: "access_denied",
+    });
+    expect(mocks.oauthSession.upsert).not.toHaveBeenCalled();
+  });
+
+  it("allows startAuthorization on a public server for an admin in multi-tenant mode", async () => {
+    enableMultiTenant();
+    const prevAppUrl = process.env.APP_URL;
+    process.env.APP_URL = "https://metamcp.example.com";
+    mocks.server.findByUuid.mockResolvedValue(server(null));
+    mocks.oauthSession.findByMcpServerUuid.mockResolvedValue({
+      ...oauthSession(),
+      client_information: {
+        client_id: "public-server-client",
+        authorization_endpoint: "https://idp.example.com/authorize",
+      },
+    });
+    mocks.oauthSession.upsert.mockResolvedValue(oauthSession());
+
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValue(new Response("not found", { status: 404 }));
+
+    try {
+      const result = await oauthImplementations.startAuthorization(
+        { mcp_server_uuid: SERVER_UUID },
+        ADMIN,
+      );
+
+      expect(result.success).toBe(true);
+      expect(mocks.oauthSession.upsert).toHaveBeenCalled();
+    } finally {
+      fetchSpy.mockRestore();
+      process.env.APP_URL = prevAppUrl;
+    }
+  });
 });
 
 describe("input.user_id is not trusted (finding 2)", () => {

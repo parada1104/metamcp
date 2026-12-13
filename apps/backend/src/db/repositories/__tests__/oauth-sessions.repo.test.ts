@@ -56,6 +56,7 @@ vi.mock("../../index", () => {
                     client_information: values.client_information ?? {},
                     tokens: values.tokens ?? null,
                     code_verifier: values.code_verifier ?? null,
+                    expected_state: values.expected_state ?? null,
                     created_at: now,
                     updated_at: now,
                   };
@@ -163,5 +164,40 @@ describe("OAuthSessionsRepository.upsert", () => {
       access_token: "tok",
       token_type: "Bearer",
     });
+  });
+
+  it("persists expected_state on insert and update, and preserves it on partial upserts", async () => {
+    const first = await repo.upsert({
+      mcp_server_uuid: serverId,
+      client_information: { client_id: "client-A" } as OAuthClientInformation,
+      code_verifier: "verifier-1",
+      expected_state: "state-nonce-1",
+    });
+
+    expect(first.expected_state).toBe("state-nonce-1");
+    expect(valuesCalls[0]).toHaveProperty("expected_state", "state-nonce-1");
+    expect(onConflictSetCalls[0]).toHaveProperty(
+      "expected_state",
+      "state-nonce-1",
+    );
+
+    const second = await repo.upsert({
+      mcp_server_uuid: serverId,
+      tokens: { access_token: "tok", token_type: "Bearer" } as OAuthTokens,
+    });
+
+    expect(second.expected_state).toBe("state-nonce-1");
+    expect(onConflictSetCalls[1]).not.toHaveProperty("expected_state");
+
+    const third = await repo.upsert({
+      mcp_server_uuid: serverId,
+      expected_state: "state-nonce-2",
+    });
+
+    expect(third.expected_state).toBe("state-nonce-2");
+    expect(onConflictSetCalls[2]).toHaveProperty(
+      "expected_state",
+      "state-nonce-2",
+    );
   });
 });

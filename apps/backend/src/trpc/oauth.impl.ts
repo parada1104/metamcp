@@ -6,6 +6,8 @@ import {
   GetOAuthSessionResponseSchema,
   RefreshOAuthTokenRequestSchema,
   RefreshOAuthTokenResponseSchema,
+  StartOAuthAuthorizationRequestSchema,
+  StartOAuthAuthorizationResponseSchema,
   UpsertOAuthSessionRequestSchema,
   UpsertOAuthSessionResponseSchema,
 } from "@repo/zod-types";
@@ -28,6 +30,11 @@ import { mcpServerPool } from "../lib/metamcp/mcp-server-pool";
 import { clearOverrideCache } from "../lib/metamcp/metamcp-middleware/tool-overrides.functional";
 import { metaMcpServerPool } from "../lib/metamcp/metamcp-server-pool";
 import { convertDbServerToParams } from "../lib/metamcp/utils";
+import {
+  discoverMetadataForTokenEndpoint,
+  initiateUpstreamOAuthAuthorization,
+  UpstreamAuthorizationInitError,
+} from "../lib/oauth-upstream/authorization-init";
 import { tryRefreshUpstreamTokens } from "../lib/oauth-upstream/refresh-on-401";
 import {
   discoverAuthorizationServerMetadata,
@@ -416,7 +423,12 @@ export const oauthImplementations = {
         ? (clientInformation.client_secret as string)
         : undefined;
 
-    const discovered = await discoverAuthorizationServerMetadata(serverUrl);
+    const discovered = await discoverMetadataForTokenEndpoint({
+      serverUrl,
+      clientInformation,
+      legacyDiscover: discoverAuthorizationServerMetadata,
+      contextLabel: `exchangeToken (server=${input.mcp_server_uuid})`,
+    });
     const tokenEndpoint = resolveTokenEndpoint({
       clientInformation,
       discovered,
@@ -566,5 +578,78 @@ export const oauthImplementations = {
           upstream_status: result.upstreamStatus,
         };
     }
+  },
+
+  // Server-side OAuth authorization initiation (RFC 9728 + RFC 8414/OIDC +
+  // RFC 7591 DCR + PKCE S256 + CSRF state). Keeps discovery and dynamic
+  // client registration out of the browser so upstream providers that omit
+  // CORS headers on `.well-known/*` or `/register` still work.
+  startAuthorization: async (
+    input: z.infer<typeof StartOAuthAuthorizationRequestSchema>,
+    userId: string,
+  ): Promise<z.infer<typeof StartOAuthAuthorizationResponseSchema>> => {
+    const serverResolution = await resolveOwnedServerUrl(
+      input.mcp_server_uuid,
+      userId,
+    );
+    if (!serverResolution.ok) {
+      return { success: false as const, ...serverResolution.error };
+    }
+    const serverUrl = serverResolution.url;
+
+    const existingSession = await oauthSessionsRepository.findByMcpServerUuid(
+      input.mcp_server_uuid,
+    );
+    const redirectUri = resolveRedirectUri();
+
+    let initResult;
+    try {
+      initResult = await initiateUpstreamOAuthAuthorization({
+        serverUrl,
+        redirectUri,
+        existingClientInformation: clientInfoAsRecord(
+          existingSession?.client_information,
+        ),
+      });
+    } catch (error) {
+      if (error instanceof UpstreamAuthorizationInitError) {
+        logger.warn(
+          `[oauth] startAuthorization failed — server=${input.mcp_server_uuid} ` +
+            `error=${error.code} status=${error.upstreamStatus ?? "n/a"}`,
+        );
+        return {
+          success: false as const,
+          error: error.code,
+          error_description: error.message,
+          ...(error.upstreamStatus !== undefined
+            ? { upstream_status: error.upstreamStatus }
+            : {}),
+        };
+      }
+      logger.error(
+        `[oauth] startAuthorization unexpected error for server ${input.mcp_server_uuid}:`,
+        error,
+      );
+      throw error;
+    }
+
+    await oauthSessionsRepository.upsert({
+      mcp_server_uuid: input.mcp_server_uuid,
+      client_information: initResult.clientInformation,
+      code_verifier: initResult.codeVerifier,
+      expected_state: initResult.expectedState,
+    });
+
+    logger.info(
+      `[oauth] authorization initiated — server=${input.mcp_server_uuid} ` +
+        `issuer=${initResult.issuer} ` +
+        `registered_new_client=${initResult.registeredNewClient} ` +
+        `state=${redactToken(initResult.expectedState)}`,
+    );
+
+    return {
+      success: true as const,
+      authorization_url: initResult.authorizationUrl,
+    };
   },
 };
