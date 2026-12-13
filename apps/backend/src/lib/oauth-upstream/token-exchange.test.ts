@@ -546,4 +546,42 @@ describe("isUpstreamUnauthorizedError", () => {
     errStr.code = "401";
     expect(isUpstreamUnauthorizedError(errStr)).toBe(false);
   });
+
+  it("recognises SDK transport errors carrying numeric code=401 even without 401 in message", () => {
+    const streamableErr = Object.assign(
+      new Error(
+        "Streamable HTTP error: Error POSTing to endpoint: Token expired",
+      ),
+      { code: 401 },
+    );
+    const sseErr = Object.assign(new Error("SSE error: invalid_token"), {
+      code: 401,
+    });
+    expect(isUpstreamUnauthorizedError(streamableErr)).toBe(true);
+    expect(isUpstreamUnauthorizedError(sseErr)).toBe(true);
+  });
+
+  it("recognises SDK transport errors carrying code=403 + OAuth invalid_token envelope", () => {
+    const err = Object.assign(
+      new Error(
+        'Streamable HTTP error: Error POSTing to endpoint: {"error":"invalid_token"}',
+      ),
+      { code: 403 },
+    );
+    expect(isUpstreamUnauthorizedError(err)).toBe(true);
+  });
+
+  it("does NOT classify bare code=403 without OAuth envelope as auth error", () => {
+    const err = Object.assign(
+      new Error("Streamable HTTP error: Error POSTing to endpoint: Forbidden"),
+      { code: 403 },
+    );
+    expect(isUpstreamUnauthorizedError(err)).toBe(false);
+  });
+
+  it("walks the .cause chain for wrapped 401 errors", () => {
+    const root = Object.assign(new Error("Token expired"), { status: 401 });
+    const wrapped = new Error("Tool execution failed", { cause: root });
+    expect(isUpstreamUnauthorizedError(wrapped)).toBe(true);
+  });
 });

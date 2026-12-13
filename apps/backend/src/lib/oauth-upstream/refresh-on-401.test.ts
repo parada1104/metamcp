@@ -269,4 +269,72 @@ describe("tryRefreshUpstreamTokens", () => {
     expect(result.upstreamStatus).toBe(400);
     expect(upsert).not.toHaveBeenCalled();
   });
+
+  it("reuses persisted tokens without POSTing when oauth_sessions already holds a newer access_token than staleAccessToken", async () => {
+    const { tryRefreshUpstreamTokens, findByMcpServerUuid, upsert } =
+      await loadModule();
+    findByMcpServerUuid.mockResolvedValue({
+      mcp_server_uuid: SERVER.uuid,
+      client_information: {
+        client_id: "c1",
+        token_endpoint: "https://upstream/token",
+      },
+      tokens: {
+        access_token: "AT_already_rotated",
+        token_type: "Bearer",
+        refresh_token: "RT_rotated",
+      },
+    });
+
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+
+    const result = await tryRefreshUpstreamTokens(SERVER, {
+      staleAccessToken: "AT_old",
+    });
+
+    expect(result.status).toBe("refreshed");
+    expect(result.tokens?.access_token).toBe("AT_already_rotated");
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(upsert).not.toHaveBeenCalled();
+  });
+
+  it("refreshes normally when oauth_sessions still holds the same staleAccessToken", async () => {
+    const { tryRefreshUpstreamTokens, findByMcpServerUuid, upsert } =
+      await loadModule();
+    findByMcpServerUuid.mockResolvedValue({
+      mcp_server_uuid: SERVER.uuid,
+      client_information: {
+        client_id: "c1",
+        token_endpoint: "https://upstream/token",
+      },
+      tokens: {
+        access_token: "AT_old",
+        token_type: "Bearer",
+        refresh_token: "RT_old",
+      },
+    });
+    upsert.mockResolvedValue({});
+
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation(async (url) => {
+        const urlStr = typeof url === "string" ? url : (url as URL).toString();
+        if (urlStr.includes("/.well-known/"))
+          return new Response("nope", { status: 404 });
+        return jsonResponse(200, {
+          access_token: "AT_new",
+          token_type: "Bearer",
+          refresh_token: "RT_new",
+        });
+      });
+
+    const result = await tryRefreshUpstreamTokens(SERVER, {
+      staleAccessToken: "AT_old",
+    });
+
+    expect(result.status).toBe("refreshed");
+    expect(result.tokens?.access_token).toBe("AT_new");
+    expect(fetchSpy).toHaveBeenCalled();
+    expect(upsert).toHaveBeenCalledTimes(1);
+  });
 });

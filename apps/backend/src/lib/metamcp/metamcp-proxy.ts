@@ -22,6 +22,7 @@ import {
   ResourceTemplate,
   Tool,
 } from "@modelcontextprotocol/sdk/types.js";
+import { ServerParameters } from "@repo/zod-types";
 
 import logger from "@/utils/logger";
 
@@ -57,7 +58,6 @@ import {
   createToolOverridesListToolsMiddleware,
   mapOverrideNameToOriginal,
 } from "./metamcp-middleware/tool-overrides.functional";
-import { isBackendSessionLostError } from "./session-error";
 import { parseToolName } from "./tool-name-parser";
 import { toolsSyncCache } from "./tools-sync-cache";
 import { sanitizeName } from "./utils";
@@ -147,7 +147,63 @@ export const createServer = async (
   const toolToClient: Record<string, ConnectedClient> = {};
   const toolToServerUuid: Record<string, string> = {};
   const promptToClient: Record<string, ConnectedClient> = {};
+  const promptToServerUuid: Record<string, string> = {};
   const resourceToClient: Record<string, ConnectedClient> = {};
+  const resourceToServerUuid: Record<string, string> = {};
+
+  const repointServerClients = (
+    targetServerUuid: string,
+    fresh: ConnectedClient,
+  ) => {
+    for (const [toolKey, mappedServerUuid] of Object.entries(
+      toolToServerUuid,
+    )) {
+      if (mappedServerUuid === targetServerUuid) {
+        toolToClient[toolKey] = fresh;
+      }
+    }
+    for (const [promptKey, mappedServerUuid] of Object.entries(
+      promptToServerUuid,
+    )) {
+      if (mappedServerUuid === targetServerUuid) {
+        promptToClient[promptKey] = fresh;
+      }
+    }
+    for (const [resourceKey, mappedServerUuid] of Object.entries(
+      resourceToServerUuid,
+    )) {
+      if (mappedServerUuid === targetServerUuid) {
+        resourceToClient[resourceKey] = fresh;
+      }
+    }
+  };
+
+  const resolveEffectiveParams = async (
+    targetServerUuid: string,
+  ): Promise<ServerParameters | undefined> => {
+    const serverParamsMap = await getMcpServers(
+      namespaceUuid,
+      includeInactiveServers,
+    );
+    const params = serverParamsMap[targetServerUuid];
+    if (!params) {
+      return undefined;
+    }
+    const forwardedHeadersByServer = handlerContext.clientRequestHeaders
+      ? extractForwardedHeaders(handlerContext.clientRequestHeaders, {
+          [targetServerUuid]: params,
+        })
+      : {};
+    return forwardedHeadersByServer[targetServerUuid]
+      ? {
+          ...params,
+          headers: mergeHeaders(
+            params.headers,
+            forwardedHeadersByServer[targetServerUuid],
+          ),
+        }
+      : params;
+  };
 
   // Helper function to detect if a server is the same instance
   const isSameServerInstance = (
@@ -366,7 +422,7 @@ export const createServer = async (
             pool: mcpServerPool,
             sessionId: context.sessionId,
             serverUuid: mcpServerUuid,
-            params,
+            params: effectiveParams,
             namespaceUuid,
             operation: "tools/list",
             serverName,
@@ -374,6 +430,7 @@ export const createServer = async (
             attempt: fetchAllToolPages,
             onFreshSession: (fresh) => {
               activeSession = fresh;
+              repointServerClients(mcpServerUuid, fresh);
             },
           });
 
@@ -528,38 +585,56 @@ export const createServer = async (
             if (sanitizeName(serverName) === serverPrefix) {
               // Found the server, now check if it has this tool with pagination
               try {
-                let foundTool = false;
-                let cursor: string | undefined = undefined;
-                let hasMore = true;
+                let activeSession = session;
+                const foundTool = await requestWithSessionRecovery({
+                  pool: mcpServerPool,
+                  sessionId,
+                  serverUuid: mcpServerUuid,
+                  params: effectiveParams,
+                  namespaceUuid,
+                  operation: "tools/list (dynamic call lookup)",
+                  serverName,
+                  session,
+                  attempt: async (active) => {
+                    let cursor: string | undefined = undefined;
+                    let hasMore = true;
 
-                while (hasMore && !foundTool) {
-                  const result: ListToolsResult = await session.client.request(
-                    {
-                      method: "tools/list",
-                      params: { cursor: cursor },
-                    },
-                    ListToolsResultSchema,
-                  );
+                    while (hasMore) {
+                      const result: ListToolsResult =
+                        await active.client.request(
+                          {
+                            method: "tools/list",
+                            params: { cursor: cursor },
+                          },
+                          ListToolsResultSchema,
+                        );
 
-                  if (
-                    result.tools?.some(
-                      (tool: Tool) => tool.name === originalToolName,
-                    )
-                  ) {
-                    foundTool = true;
-                    // Tool exists, populate mappings for future use and use it
-                    clientForTool = session;
-                    serverUuid = mcpServerUuid;
-                    toolToClient[name] = session;
-                    toolToServerUuid[name] = mcpServerUuid;
-                    break;
-                  }
+                      if (
+                        result.tools?.some(
+                          (tool: Tool) => tool.name === originalToolName,
+                        )
+                      ) {
+                        return true;
+                      }
 
-                  cursor = result.nextCursor;
-                  hasMore = !!result.nextCursor;
-                }
+                      cursor = result.nextCursor;
+                      hasMore = !!result.nextCursor;
+                    }
+
+                    return false;
+                  },
+                  onFreshSession: (fresh) => {
+                    activeSession = fresh;
+                    repointServerClients(mcpServerUuid, fresh);
+                  },
+                });
 
                 if (foundTool) {
+                  // Tool exists, populate mappings for future use and use it
+                  clientForTool = activeSession;
+                  serverUuid = mcpServerUuid;
+                  toolToClient[name] = activeSession;
+                  toolToServerUuid[name] = mcpServerUuid;
                   break;
                 }
               } catch (error) {
@@ -615,61 +690,31 @@ export const createServer = async (
       );
 
     try {
-      return (await callOnce(clientForTool)) as CallToolResult;
-    } catch (error) {
-      if (!isBackendSessionLostError(error)) {
-        logger.error(
-          `Error calling tool "${name}" through ${
-            clientForTool.client.getServerVersion()?.name || "unknown"
-          }:`,
-          error,
-        );
-        throw error;
-      }
-
-      logger.warn(
-        `Backend reported session lost for server ${serverUuid} on tool "${name}"; invalidating pool and retrying once.`,
-      );
-
-      await mcpServerPool.invalidateServerConnection(sessionId, serverUuid);
-      delete toolToClient[name];
-
-      const serverParamsMap = await getMcpServers(
-        namespaceUuid,
-        includeInactiveServers,
-      );
-      const params = serverParamsMap[serverUuid];
-      if (!params) {
-        throw new Error(
-          `Cannot re-initialize session: server ${serverUuid} no longer present in namespace ${namespaceUuid}`,
-        );
-      }
-
-      const freshSession = await mcpServerPool.getSession(
+      return (await requestWithSessionRecovery({
+        pool: mcpServerPool,
         sessionId,
         serverUuid,
-        params,
+        resolveParams: () => resolveEffectiveParams(serverUuid),
         namespaceUuid,
+        operation: `tools/call (${name})`,
+        serverName:
+          clientForTool.client.getServerVersion()?.name || serverPrefix,
+        session: clientForTool,
+        attempt: (active) => callOnce(active) as Promise<CallToolResult>,
+        onFreshSession: (fresh) => {
+          clientForTool = fresh;
+          toolToClient[name] = fresh;
+          repointServerClients(serverUuid, fresh);
+        },
+      })) as CallToolResult;
+    } catch (error) {
+      logger.error(
+        `Error calling tool "${name}" through ${
+          clientForTool.client.getServerVersion()?.name || "unknown"
+        }:`,
+        error,
       );
-      if (!freshSession) {
-        throw new Error(
-          `Failed to re-initialize session for server ${serverUuid} after backend session loss`,
-        );
-      }
-
-      toolToClient[name] = freshSession;
-
-      try {
-        return (await callOnce(freshSession)) as CallToolResult;
-      } catch (retryError) {
-        logger.error(
-          `Error calling tool "${name}" through ${
-            freshSession.client.getServerVersion()?.name || "unknown"
-          } after session re-initialize:`,
-          retryError,
-        );
-        throw retryError;
-      }
+      throw error;
     }
   };
 
@@ -731,7 +776,8 @@ export const createServer = async (
   // Get Prompt Handler
   server.setRequestHandler(GetPromptRequestSchema, async (request) => {
     const { name } = request.params;
-    const clientForPrompt = promptToClient[name];
+    let clientForPrompt = promptToClient[name];
+    const serverUuid = promptToServerUuid[name];
 
     if (!clientForPrompt) {
       throw new Error(`Unknown prompt: ${name}`);
@@ -745,19 +791,40 @@ export const createServer = async (
       }
 
       const promptName = parsed.originalToolName;
-      const response = await clientForPrompt.client.request(
-        {
-          method: "prompts/get",
-          params: {
-            name: promptName,
-            arguments: request.params.arguments || {},
-            _meta: request.params._meta,
+      const attemptPrompt = (active: ConnectedClient) =>
+        active.client.request(
+          {
+            method: "prompts/get",
+            params: {
+              name: promptName,
+              arguments: request.params.arguments || {},
+              _meta: request.params._meta,
+            },
           },
-        },
-        GetPromptResultSchema,
-      );
+          GetPromptResultSchema,
+        );
 
-      return response;
+      if (!serverUuid) {
+        return await attemptPrompt(clientForPrompt);
+      }
+
+      return await requestWithSessionRecovery({
+        pool: mcpServerPool,
+        sessionId,
+        serverUuid,
+        resolveParams: () => resolveEffectiveParams(serverUuid),
+        namespaceUuid,
+        operation: `prompts/get (${name})`,
+        serverName:
+          clientForPrompt.client.getServerVersion()?.name || serverUuid,
+        session: clientForPrompt,
+        attempt: attemptPrompt,
+        onFreshSession: (fresh) => {
+          clientForPrompt = fresh;
+          promptToClient[name] = fresh;
+          repointServerClients(serverUuid, fresh);
+        },
+      });
     } catch (error) {
       logger.error(
         `Error getting prompt through ${
@@ -865,7 +932,7 @@ export const createServer = async (
             pool: mcpServerPool,
             sessionId,
             serverUuid: uuid,
-            params,
+            params: effectiveParams,
             namespaceUuid,
             operation: "prompts/list",
             serverName,
@@ -883,6 +950,7 @@ export const createServer = async (
               ),
             onFreshSession: (fresh) => {
               activeSession = fresh;
+              repointServerClients(uuid, fresh);
             },
           });
 
@@ -890,6 +958,7 @@ export const createServer = async (
             const promptsWithSource = result.prompts.map((prompt) => {
               const promptName = `${sanitizeName(serverName)}__${prompt.name}`;
               promptToClient[promptName] = activeSession;
+              promptToServerUuid[promptName] = uuid;
               return {
                 ...prompt,
                 name: promptName,
@@ -1020,7 +1089,7 @@ export const createServer = async (
             pool: mcpServerPool,
             sessionId,
             serverUuid: uuid,
-            params,
+            params: effectiveParams,
             namespaceUuid,
             operation: "resources/list",
             serverName,
@@ -1038,12 +1107,14 @@ export const createServer = async (
               ),
             onFreshSession: (fresh) => {
               activeSession = fresh;
+              repointServerClients(uuid, fresh);
             },
           });
 
           if (result.resources) {
             const resourcesWithSource = result.resources.map((resource) => {
               resourceToClient[resource.uri] = activeSession;
+              resourceToServerUuid[resource.uri] = uuid;
               return {
                 ...resource,
                 name: resource.name || "",
@@ -1080,23 +1151,47 @@ export const createServer = async (
   // Read Resource Handler
   server.setRequestHandler(ReadResourceRequestSchema, async (request) => {
     const { uri } = request.params;
-    const clientForResource = resourceToClient[uri];
+    let clientForResource = resourceToClient[uri];
+    const serverUuid = resourceToServerUuid[uri];
 
     if (!clientForResource) {
       throw new Error(`Unknown resource: ${uri}`);
     }
 
     try {
-      return await clientForResource.client.request(
-        {
-          method: "resources/read",
-          params: {
-            uri,
-            _meta: request.params._meta,
+      const attemptRead = (active: ConnectedClient) =>
+        active.client.request(
+          {
+            method: "resources/read",
+            params: {
+              uri,
+              _meta: request.params._meta,
+            },
           },
+          ReadResourceResultSchema,
+        );
+
+      if (!serverUuid) {
+        return await attemptRead(clientForResource);
+      }
+
+      return await requestWithSessionRecovery({
+        pool: mcpServerPool,
+        sessionId,
+        serverUuid,
+        resolveParams: () => resolveEffectiveParams(serverUuid),
+        namespaceUuid,
+        operation: `resources/read (${uri})`,
+        serverName:
+          clientForResource.client.getServerVersion()?.name || serverUuid,
+        session: clientForResource,
+        attempt: attemptRead,
+        onFreshSession: (fresh) => {
+          clientForResource = fresh;
+          resourceToClient[uri] = fresh;
+          repointServerClients(serverUuid, fresh);
         },
-        ReadResourceResultSchema,
-      );
+      });
     } catch (error) {
       logger.error(
         `Error reading resource through ${
@@ -1201,14 +1296,13 @@ export const createServer = async (
             params.name || session.client.getServerVersion()?.name || "";
 
           try {
-            // No per-client map to repoint here (templates aren't keyed to a
-            // client), so onFreshSession is omitted — the recovery still
-            // invalidates + retries on the fresh session.
+            // Repoint cached tool/prompt/resource maps for this server if
+            // recovery swaps in a fresh session during templates listing.
             const result = await requestWithSessionRecovery({
               pool: mcpServerPool,
               sessionId,
               serverUuid: uuid,
-              params,
+              params: effectiveParams,
               namespaceUuid,
               operation: "resources/templates/list",
               serverName,
@@ -1224,6 +1318,9 @@ export const createServer = async (
                   },
                   ListResourceTemplatesResultSchema,
                 ),
+              onFreshSession: (fresh) => {
+                repointServerClients(uuid, fresh);
+              },
             });
 
             if (result.resourceTemplates) {

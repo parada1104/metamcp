@@ -337,30 +337,48 @@ const INVALID_TOKEN_OAUTH_ERROR_CODES = [
 // is treated as a legitimate permission denial — refreshing the token
 // won't make it go away, and burning a rotating refresh_token on it
 // would be worse than no-op.
-export function isUpstreamUnauthorizedError(error: unknown): boolean {
-  if (!error) return false;
-  if (
-    typeof error === "object" &&
-    "name" in error &&
-    (error as { name?: string }).name === "UnauthorizedError"
-  ) {
+const MAX_AUTH_ERROR_CAUSE_DEPTH = 8;
+
+function nodeIsUnauthorizedError(node: unknown): boolean {
+  if (!node || typeof node !== "object") {
+    return false;
+  }
+
+  const record = node as {
+    name?: unknown;
+    code?: unknown;
+    status?: unknown;
+    message?: unknown;
+  };
+
+  if (record.name === "UnauthorizedError") {
     return true;
   }
-  if (!(error instanceof Error)) return false;
-
-  const message = error.message;
 
   // SDK transport errors (StreamableHTTPError / SseError) carry the HTTP
   // status only in a numeric `.code`; since SDK 1.32 the message is
   // "Error POSTing to endpoint: <body>" with no "401" in it.
-  const code = (error as { code?: unknown }).code;
-  if (code === 401) return true;
+  if (record.code === 401 || record.status === 401) {
+    return true;
+  }
 
-  if (/\b401\b|unauthorized/i.test(message)) return true;
+  const message =
+    node instanceof Error
+      ? node.message
+      : typeof record.message === "string"
+        ? record.message
+        : "";
+
+  if (/\b401\b|unauthorized/i.test(message)) {
+    return true;
+  }
 
   // The WWW-Authenticate header is not in the SDK error message, so a 403
   // only counts when the OAuth error envelope (or header hint) is present.
-  if (/\b403\b/.test(message) || code === 403) {
+  const is403 =
+    record.code === 403 || record.status === 403 || /\b403\b/.test(message);
+
+  if (is403) {
     const codes = INVALID_TOKEN_OAUTH_ERROR_CODES.join("|");
     const oauthEnvelope = new RegExp(`"error"\\s*:\\s*"(?:${codes})"`);
     if (oauthEnvelope.test(message)) return true;
@@ -371,6 +389,34 @@ export function isUpstreamUnauthorizedError(error: unknown): boolean {
     if (/WWW-Authenticate/i.test(message) && /\bBearer\b/.test(message)) {
       return true;
     }
+  }
+
+  return false;
+}
+
+export function isUpstreamUnauthorizedError(error: unknown): boolean {
+  if (!error) return false;
+
+  let current: unknown = error;
+  let depth = 0;
+  const seen = new Set<unknown>();
+
+  while (current != null && depth < MAX_AUTH_ERROR_CAUSE_DEPTH) {
+    if (seen.has(current)) {
+      break;
+    }
+    seen.add(current);
+
+    if (nodeIsUnauthorizedError(current)) {
+      return true;
+    }
+
+    if (typeof current === "object" && "cause" in current) {
+      current = (current as { cause?: unknown }).cause;
+      depth += 1;
+      continue;
+    }
+    break;
   }
 
   return false;

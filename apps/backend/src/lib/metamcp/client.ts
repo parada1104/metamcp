@@ -23,6 +23,10 @@ export interface ConnectedClient {
   client: Client;
   cleanup: () => Promise<void>;
   onProcessCrash?: (exitCode: number | null, signal: string | null) => void;
+  /** The OAuth access_token used to open this connection, if any. */
+  oauthAccessToken?: string;
+  /** Set synchronously before cleanup when evicted by an OAuth 401 refresh. */
+  evictedForOAuthRefresh?: boolean;
 }
 
 /**
@@ -162,9 +166,15 @@ export const createMetaMcpClient = (
   return { client, transport };
 };
 
+export interface ConnectMetaMcpClientOptions {
+  /** Skip refresh-on-401 during connect (e.g. caller just refreshed tokens). */
+  skipRefreshOn401?: boolean;
+}
+
 export const connectMetaMcpClient = async (
   serverParams: ServerParameters,
   onProcessCrash?: (exitCode: number | null, signal: string | null) => void,
+  options?: ConnectMetaMcpClientOptions,
 ): Promise<ConnectedClient | undefined> => {
   const waitFor = 5000;
 
@@ -266,6 +276,7 @@ export const connectMetaMcpClient = async (
       const connectedClient = client;
       return {
         client: connectedClient,
+        oauthAccessToken: serverParams.oauth_tokens?.access_token,
         cleanup: async () => {
           await connectedTransport.close();
           await connectedClient.close();
@@ -359,13 +370,16 @@ export const connectMetaMcpClient = async (
       //    we fall through.
       if (
         isHttpServer &&
+        !options?.skipRefreshOn401 &&
         !refreshedThisConnect &&
         serverParams.oauth_tokens?.refresh_token &&
         isUpstreamUnauthorizedError(error)
       ) {
         refreshedThisConnect = true;
         try {
-          const refresh = await tryRefreshUpstreamTokens(serverParams);
+          const refresh = await tryRefreshUpstreamTokens(serverParams, {
+            staleAccessToken: serverParams.oauth_tokens.access_token,
+          });
           if (refresh.status === "refreshed" && refresh.tokens) {
             serverParams.oauth_tokens = {
               access_token: refresh.tokens.access_token,
@@ -398,6 +412,15 @@ export const connectMetaMcpClient = async (
             refreshError,
           );
         }
+      } else if (
+        isHttpServer &&
+        isUpstreamUnauthorizedError(error) &&
+        (options?.skipRefreshOn401 || refreshedThisConnect)
+      ) {
+        logger.warn(
+          `[oauth] upstream still returned 401 for ${serverParams.name} (${serverParams.uuid}) after refresh; aborting connect`,
+        );
+        break;
       }
 
       // 2. Post-auth race recovery (issue #298): if tokens were issued
