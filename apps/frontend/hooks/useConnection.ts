@@ -1,4 +1,7 @@
-import { auth } from "@modelcontextprotocol/sdk/client/auth.js";
+import {
+  auth,
+  type OAuthClientProvider,
+} from "@modelcontextprotocol/sdk/client/auth.js";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import {
   SSEClientTransport,
@@ -46,7 +49,86 @@ import {
   StdErrNotificationSchema,
 } from "../lib/notificationTypes";
 import { createAuthProvider } from "../lib/oauth-provider";
-import { trpc } from "../lib/trpc";
+import { trpc, vanillaTrpcClient } from "../lib/trpc";
+
+function parseSafeAuthorizationUrl(rawUrl: string): URL | null {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+      return parsed;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+// Handles 401 errors from upstream MCP servers. For persisted MCP servers,
+// initiates OAuth server-side (`frontend.oauth.startAuthorization`) so upstream
+// `.well-known/*` and `/register` endpoints do not need browser CORS headers.
+export async function handleConnectionAuthError({
+  error,
+  mcpServerUuid,
+  url,
+  isMetaMCP = false,
+  authProvider,
+  setConnectionStatus,
+}: {
+  error: unknown;
+  mcpServerUuid: string;
+  url: string;
+  isMetaMCP?: boolean;
+  authProvider: OAuthClientProvider;
+  setConnectionStatus: (status: ConnectionStatus) => void;
+}): Promise<boolean> {
+  if (!isUnauthorizedError(error)) {
+    return false;
+  }
+
+  sessionStorage.setItem(SESSION_KEYS.SERVER_URL, url || "");
+  sessionStorage.setItem(SESSION_KEYS.MCP_SERVER_UUID, mcpServerUuid);
+
+  if (mcpServerUuid && !isMetaMCP) {
+    try {
+      const result =
+        await vanillaTrpcClient.frontend.oauth.startAuthorization.mutate({
+          mcp_server_uuid: mcpServerUuid,
+        });
+
+      if (result.success) {
+        const safeUrl = parseSafeAuthorizationUrl(result.authorization_url);
+        if (!safeUrl) {
+          toast.error("Received an invalid OAuth authorization URL.");
+          setConnectionStatus("error");
+          return false;
+        }
+        window.location.href = safeUrl.href;
+        return false;
+      }
+
+      toast.error(
+        result.error_description ||
+          result.error ||
+          "Failed to start OAuth authorization",
+      );
+      setConnectionStatus("error");
+      return false;
+    } catch (startError) {
+      toast.error(
+        startError instanceof Error
+          ? startError.message
+          : "Failed to start OAuth authorization",
+      );
+      setConnectionStatus("error");
+      return false;
+    }
+  }
+
+  const result = await auth(authProvider, {
+    serverUrl: url || "",
+  });
+  return result === "AUTHORIZED";
+}
 
 // Mirror the MCP SDK's zod 3/4 compatibility types. SDK 1.26 result schemas use
 // the zod 4 API (surfaced via zod 3.25's zod/v4 export), so request helpers must
@@ -293,16 +375,14 @@ export function useConnection({
   });
 
   const handleAuthError = useMemoizedFn(async (error: unknown) => {
-    if (is401Error(error)) {
-      sessionStorage.setItem(SESSION_KEYS.SERVER_URL, url || "");
-      sessionStorage.setItem(SESSION_KEYS.MCP_SERVER_UUID, mcpServerUuid);
-
-      const result = await auth(authProvider, {
-        serverUrl: url || "",
-      });
-      return result === "AUTHORIZED";
-    }
-    return false;
+    return handleConnectionAuthError({
+      error,
+      mcpServerUuid,
+      url,
+      isMetaMCP,
+      authProvider,
+      setConnectionStatus,
+    });
   });
 
   const connect = useMemoizedFn(
