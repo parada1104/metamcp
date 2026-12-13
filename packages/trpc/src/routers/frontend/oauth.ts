@@ -5,6 +5,8 @@ import {
   GetOAuthSessionResponseSchema,
   RefreshOAuthTokenRequestSchema,
   RefreshOAuthTokenResponseSchema,
+  StartOAuthAuthorizationRequestSchema,
+  StartOAuthAuthorizationResponseSchema,
   UpsertOAuthSessionRequestSchema,
   UpsertOAuthSessionResponseSchema,
 } from "@repo/zod-types";
@@ -33,6 +35,10 @@ export const createOAuthRouter = (
       input: z.infer<typeof RefreshOAuthTokenRequestSchema>,
       userId: string,
     ) => Promise<z.infer<typeof RefreshOAuthTokenResponseSchema>>;
+    startAuthorization: (
+      input: z.infer<typeof StartOAuthAuthorizationRequestSchema>,
+      userId: string,
+    ) => Promise<z.infer<typeof StartOAuthAuthorizationResponseSchema>>;
   },
 ) => {
   return router({
@@ -76,6 +82,17 @@ export const createOAuthRouter = (
       .output(RefreshOAuthTokenResponseSchema)
       .mutation(async ({ input, ctx }) => {
         return await implementations.refreshToken(input, ctx.user.id);
+      }),
+
+    // Protected: Server-side OAuth authorization initiation (discovery +
+    // DCR + PKCE + CSRF state + authorization_url). Runs server-side so
+    // upstream providers whose .well-known/* or /register endpoints omit
+    // CORS headers still work, and enforces ownership/SSRF server-side.
+    startAuthorization: protectedProcedure
+      .input(StartOAuthAuthorizationRequestSchema)
+      .output(StartOAuthAuthorizationResponseSchema)
+      .mutation(async ({ input, ctx }) => {
+        return await implementations.startAuthorization(input, ctx.user.id);
       }),
   });
 };

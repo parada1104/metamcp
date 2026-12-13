@@ -1113,3 +1113,384 @@ describe("session invalidation after successful token exchange/refresh", () => {
     fetchSpy.mockRestore();
   });
 });
+
+describe("oauthImplementations.startAuthorization", () => {
+  const USER_ID = "user-1";
+  const SERVER_UUID = "00000000-0000-0000-0000-000000000def";
+
+  beforeEach(() => {
+    process.env.APP_URL = "https://metamcp.example.com";
+    vi.clearAllMocks();
+  });
+
+  afterEach(() => {
+    process.env.APP_URL = ORIGINAL_APP_URL;
+  });
+
+  const loadModule = async () => {
+    const repos = await import("../db/repositories");
+    const impl = await import("./oauth.impl");
+    return {
+      oauthImplementations: impl.oauthImplementations,
+      findByMcpServerUuid: repos.oauthSessionsRepository
+        .findByMcpServerUuid as ReturnType<typeof vi.fn>,
+      upsert: repos.oauthSessionsRepository.upsert as ReturnType<typeof vi.fn>,
+      clearExpectedState: repos.oauthSessionsRepository
+        .clearExpectedState as ReturnType<typeof vi.fn>,
+      findServerByUuid: repos.mcpServersRepository.findByUuid as ReturnType<
+        typeof vi.fn
+      >,
+    };
+  };
+
+  const makeServer = (overrides: Record<string, unknown> = {}) => ({
+    uuid: SERVER_UUID,
+    name: "oauth-server",
+    type: "STREAMABLE_HTTP" as const,
+    url: "https://mcp.upstream.example/mcp",
+    user_id: USER_ID,
+    description: null,
+    command: null,
+    args: [] as string[],
+    env: {},
+    error_status: "NONE" as const,
+    created_at: new Date(),
+    bearerToken: null,
+    headers: {},
+    ...overrides,
+  });
+
+  it("runs discovery + cross-host DCR, persists session, and works end-to-end with exchangeToken", async () => {
+    const {
+      oauthImplementations,
+      findByMcpServerUuid,
+      upsert,
+      clearExpectedState,
+      findServerByUuid,
+    } = await loadModule();
+
+    findServerByUuid.mockResolvedValue(makeServer());
+    let persistedSession: Record<string, unknown> | undefined;
+    findByMcpServerUuid.mockImplementation(async () => persistedSession);
+    upsert.mockImplementation(async (input: Record<string, unknown>) => {
+      persistedSession = {
+        uuid: "sess-1",
+        ...(persistedSession ?? {}),
+        ...input,
+      };
+      return persistedSession;
+    });
+    clearExpectedState.mockResolvedValue({});
+
+    const captured: {
+      tokenExchangeBody: URLSearchParams | null;
+      tokenEndpointCalled: string;
+    } = {
+      tokenExchangeBody: null,
+      tokenEndpointCalled: "",
+    };
+
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation(async (url, init) => {
+        const urlStr = typeof url === "string" ? url : (url as URL).toString();
+        if (
+          urlStr ===
+          "https://mcp.upstream.example/.well-known/oauth-protected-resource/mcp"
+        ) {
+          return jsonResponse(200, {
+            resource: "https://mcp.upstream.example/mcp",
+            authorization_servers: ["https://authkit.provider.example"],
+            scopes_supported: ["openid", "profile"],
+          });
+        }
+        if (
+          urlStr ===
+          "https://authkit.provider.example/.well-known/oauth-authorization-server"
+        ) {
+          return jsonResponse(200, {
+            issuer: "https://authkit.provider.example",
+            authorization_endpoint:
+              "https://authkit.provider.example/oauth2/authorize",
+            token_endpoint: "https://authkit.provider.example/oauth2/token",
+            registration_endpoint:
+              "https://register.provider.example/oauth2/register",
+            response_types_supported: ["code"],
+            code_challenge_methods_supported: ["S256"],
+          });
+        }
+        if (
+          urlStr === "https://register.provider.example/oauth2/register" &&
+          init?.method === "POST"
+        ) {
+          return jsonResponse(201, {
+            client_id: "dcr-workos-like-id",
+            token_endpoint_auth_method: "none",
+          });
+        }
+        if (
+          urlStr === "https://authkit.provider.example/oauth2/token" &&
+          init?.method === "POST"
+        ) {
+          captured.tokenEndpointCalled = urlStr;
+          captured.tokenExchangeBody = init.body as URLSearchParams;
+          return jsonResponse(200, {
+            access_token: "AT_end_to_end",
+            token_type: "Bearer",
+            refresh_token: "RT_end_to_end",
+          });
+        }
+        return new Response("not found", { status: 404 });
+      });
+
+    const initResult = await oauthImplementations.startAuthorization(
+      { mcp_server_uuid: SERVER_UUID },
+      USER_ID,
+    );
+
+    expect(initResult.success).toBe(true);
+    if (!initResult.success) throw new Error("expected success");
+
+    const authUrl = new URL(initResult.authorization_url);
+    expect(authUrl.origin + authUrl.pathname).toBe(
+      "https://authkit.provider.example/oauth2/authorize",
+    );
+    expect(authUrl.searchParams.get("client_id")).toBe("dcr-workos-like-id");
+    expect(authUrl.searchParams.get("redirect_uri")).toBe(
+      "https://metamcp.example.com/fe-oauth/callback",
+    );
+    expect(authUrl.searchParams.get("code_challenge_method")).toBe("S256");
+    expect(authUrl.searchParams.get("resource")).toBe(
+      "https://mcp.upstream.example/mcp",
+    );
+    const stateFromUrl = authUrl.searchParams.get("state");
+    if (!stateFromUrl) throw new Error("expected state in authorization_url");
+
+    expect(persistedSession).toMatchObject({
+      mcp_server_uuid: SERVER_UUID,
+      expected_state: stateFromUrl,
+      client_information: expect.objectContaining({
+        client_id: "dcr-workos-like-id",
+        issuer: "https://authkit.provider.example",
+      }),
+    });
+    expect(typeof persistedSession?.code_verifier).toBe("string");
+
+    // Feed the exact persisted session and state directly into exchangeToken
+    const exchangeResult = await oauthImplementations.exchangeToken(
+      {
+        mcp_server_uuid: SERVER_UUID,
+        code: "AUTH_CODE_123",
+        state: stateFromUrl,
+      },
+      USER_ID,
+    );
+
+    expect(exchangeResult).toEqual({
+      success: true,
+      message: "OAuth tokens persisted",
+    });
+    expect(captured.tokenEndpointCalled).toBe(
+      "https://authkit.provider.example/oauth2/token",
+    );
+    expect(captured.tokenExchangeBody?.get("code")).toBe("AUTH_CODE_123");
+    expect(captured.tokenExchangeBody?.get("code_verifier")).toBe(
+      persistedSession?.code_verifier,
+    );
+    expect(captured.tokenExchangeBody?.get("client_id")).toBe(
+      "dcr-workos-like-id",
+    );
+    expect(captured.tokenExchangeBody?.get("redirect_uri")).toBe(
+      "https://metamcp.example.com/fe-oauth/callback",
+    );
+    expect(clearExpectedState).toHaveBeenCalledWith(SERVER_UUID);
+    fetchSpy.mockRestore();
+  });
+
+  it("rejects unknown servers, servers owned by another user, and STDIO servers", async () => {
+    const { oauthImplementations, findServerByUuid, upsert } =
+      await loadModule();
+
+    // Not found
+    findServerByUuid.mockResolvedValue(undefined);
+    const notFound = await oauthImplementations.startAuthorization(
+      { mcp_server_uuid: SERVER_UUID },
+      USER_ID,
+    );
+    expect(notFound).toMatchObject({
+      success: false,
+      error: "server_not_found",
+    });
+
+    // Owned by another user
+    findServerByUuid.mockResolvedValue(makeServer({ user_id: "other-user" }));
+    const denied = await oauthImplementations.startAuthorization(
+      { mcp_server_uuid: SERVER_UUID },
+      USER_ID,
+    );
+    expect(denied).toMatchObject({
+      success: false,
+      error: "access_denied",
+    });
+
+    // STDIO server (not OAuth capable)
+    findServerByUuid.mockResolvedValue(
+      makeServer({ type: "STDIO", url: null }),
+    );
+    const stdio = await oauthImplementations.startAuthorization(
+      { mcp_server_uuid: SERVER_UUID },
+      USER_ID,
+    );
+    expect(stdio).toMatchObject({
+      success: false,
+      error: "server_not_oauth_capable",
+    });
+
+    // Non-HTTP(S) URL (SSRF guard)
+    findServerByUuid.mockResolvedValue(
+      makeServer({ url: "file:///etc/passwd" }),
+    );
+    const nonHttp = await oauthImplementations.startAuthorization(
+      { mcp_server_uuid: SERVER_UUID },
+      USER_ID,
+    );
+    expect(nonHttp).toMatchObject({
+      success: false,
+      error: "server_not_oauth_capable",
+    });
+
+    expect(upsert).not.toHaveBeenCalled();
+  });
+
+  it("returns typed upstream error on dcr_not_supported or DCR HTTP 500 without mutating oauth_sessions", async () => {
+    const {
+      oauthImplementations,
+      findServerByUuid,
+      findByMcpServerUuid,
+      upsert,
+    } = await loadModule();
+
+    findServerByUuid.mockResolvedValue(makeServer());
+    findByMcpServerUuid.mockResolvedValue(undefined);
+
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation(async (url, init) => {
+        const urlStr = typeof url === "string" ? url : (url as URL).toString();
+        if (
+          urlStr ===
+          "https://mcp.upstream.example/.well-known/oauth-authorization-server"
+        ) {
+          return jsonResponse(200, {
+            issuer: "https://mcp.upstream.example",
+            authorization_endpoint: "https://mcp.upstream.example/authorize",
+            registration_endpoint: "https://mcp.upstream.example/register",
+            response_types_supported: ["code"],
+          });
+        }
+        if (
+          urlStr === "https://mcp.upstream.example/register" &&
+          init?.method === "POST"
+        ) {
+          return new Response("upstream boom", { status: 502 });
+        }
+        return new Response("not found", { status: 404 });
+      });
+
+    const result = await oauthImplementations.startAuthorization(
+      { mcp_server_uuid: SERVER_UUID },
+      USER_ID,
+    );
+
+    expect(result).toMatchObject({
+      success: false,
+      error: "dcr_failed",
+      upstream_status: 502,
+    });
+    expect(upsert).not.toHaveBeenCalled();
+
+    // Server without registration_endpoint -> dcr_not_supported
+    fetchSpy.mockImplementation(async (url) => {
+      const urlStr = typeof url === "string" ? url : (url as URL).toString();
+      if (
+        urlStr ===
+        "https://mcp.upstream.example/.well-known/oauth-authorization-server"
+      ) {
+        return jsonResponse(200, {
+          issuer: "https://mcp.upstream.example",
+          authorization_endpoint: "https://mcp.upstream.example/authorize",
+          response_types_supported: ["code"],
+        });
+      }
+      return new Response("not found", { status: 404 });
+    });
+
+    const noDcr = await oauthImplementations.startAuthorization(
+      { mcp_server_uuid: SERVER_UUID },
+      USER_ID,
+    );
+    expect(noDcr).toMatchObject({
+      success: false,
+      error: "dcr_not_supported",
+    });
+    expect(upsert).not.toHaveBeenCalled();
+    fetchSpy.mockRestore();
+  });
+
+  it("reuses a pre-registered OAuth client without calling DCR and re-throws internal errors", async () => {
+    const {
+      oauthImplementations,
+      findServerByUuid,
+      findByMcpServerUuid,
+      upsert,
+    } = await loadModule();
+
+    findServerByUuid.mockResolvedValue(makeServer());
+    findByMcpServerUuid.mockResolvedValue({
+      uuid: "sess-prereg",
+      mcp_server_uuid: SERVER_UUID,
+      client_information: {
+        client_id: "pre-reg-client",
+        client_secret: "super-secret",
+        authorization_endpoint: "https://idp.example.com/oauth/authorize",
+        token_endpoint: "https://idp.example.com/oauth/token",
+      },
+      tokens: null,
+      code_verifier: null,
+      expected_state: null,
+    });
+    upsert.mockResolvedValue({ uuid: "sess-prereg" });
+
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation(
+        async () => new Response("not found", { status: 404 }),
+      );
+
+    const result = await oauthImplementations.startAuthorization(
+      { mcp_server_uuid: SERVER_UUID },
+      USER_ID,
+    );
+    expect(result.success).toBe(true);
+    if (result.success) {
+      const authUrl = new URL(result.authorization_url);
+      expect(authUrl.origin + authUrl.pathname).toBe(
+        "https://idp.example.com/oauth/authorize",
+      );
+      expect(authUrl.searchParams.get("client_id")).toBe("pre-reg-client");
+    }
+    expect(
+      fetchSpy.mock.calls.filter(([, init]) => init?.method === "POST"),
+    ).toHaveLength(0);
+
+    // Missing APP_URL is an internal configuration bug and must not be masked
+    delete process.env.APP_URL;
+    await expect(
+      oauthImplementations.startAuthorization(
+        { mcp_server_uuid: SERVER_UUID },
+        USER_ID,
+      ),
+    ).rejects.toThrow(/APP_URL/);
+    fetchSpy.mockRestore();
+  });
+});

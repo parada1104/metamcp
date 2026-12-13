@@ -251,6 +251,28 @@ export const RefreshOAuthTokenResponseSchema = z.union([
   }),
 ]);
 
+// Server-side OAuth authorization initiation (RFC 9728 + RFC 8414/OIDC +
+// RFC 7591 DCR + PKCE S256 + CSRF state). As with
+// `ExchangeOAuthTokenRequestSchema`, the upstream URL is NEVER accepted from
+// the caller — it is resolved server-side from the `mcp_servers` row to
+// prevent SSRF.
+export const StartOAuthAuthorizationRequestSchema = z.object({
+  mcp_server_uuid: z.string().uuid(),
+});
+
+export const StartOAuthAuthorizationResponseSchema = z.union([
+  z.object({
+    success: z.literal(true),
+    authorization_url: z.string().url(),
+  }),
+  z.object({
+    success: z.literal(false),
+    error: z.string(),
+    error_description: z.string().optional(),
+    upstream_status: z.number().optional(),
+  }),
+]);
+
 // Repository-specific schemas.
 //
 // `tokens` is typed against UpstreamTokenResponseSchema (RFC 6749 +
