@@ -584,34 +584,37 @@ describe("initiateUpstreamOAuthAuthorization", () => {
     });
   });
 
-  it("rejects a fragment component in an RFC 8707 resource indicator", async () => {
-    const fetchImpl = vi.fn<FetchImpl>(async (url) => {
-      if (String(url).includes("oauth-protected-resource")) {
+  it.each(["#fragment", "#"])(
+    "rejects a fragment component (%s) in an RFC 8707 resource indicator",
+    async (fragment) => {
+      const fetchImpl = vi.fn<FetchImpl>(async (url) => {
+        if (String(url).includes("oauth-protected-resource")) {
+          return jsonResponse(200, {
+            resource: `https://mcp.example.com/v1/mcp${fragment}`,
+            authorization_servers: ["https://auth.example.com"],
+          });
+        }
         return jsonResponse(200, {
-          resource: "https://mcp.example.com/v1/mcp#fragment",
-          authorization_servers: ["https://auth.example.com"],
+          issuer: "https://auth.example.com",
+          authorization_endpoint: "https://auth.example.com/authorize",
+          token_endpoint: "https://auth.example.com/token",
+          response_types_supported: ["code"],
         });
-      }
-      return jsonResponse(200, {
-        issuer: "https://auth.example.com",
-        authorization_endpoint: "https://auth.example.com/authorize",
-        token_endpoint: "https://auth.example.com/token",
-        response_types_supported: ["code"],
       });
-    });
 
-    await expect(
-      initiateUpstreamOAuthAuthorization({
-        serverUrl: "https://mcp.example.com/v1/mcp",
-        redirectUri: REDIRECT_URI,
-        existingClientInformation: { client_id: "pre-reg" },
-        fetchImpl,
-      }),
-    ).rejects.toMatchObject({
-      name: "UpstreamAuthorizationInitError",
-      code: "invalid_resource_metadata",
-    });
-  });
+      await expect(
+        initiateUpstreamOAuthAuthorization({
+          serverUrl: "https://mcp.example.com/v1/mcp",
+          redirectUri: REDIRECT_URI,
+          existingClientInformation: { client_id: "pre-reg" },
+          fetchImpl,
+        }),
+      ).rejects.toMatchObject({
+        name: "UpstreamAuthorizationInitError",
+        code: "invalid_resource_metadata",
+      });
+    },
+  );
 
   it("prefers external PRM authorization server over legacy root AS metadata during token discovery", async () => {
     const serverUrl = "https://mcp.example.com/v1/mcp";

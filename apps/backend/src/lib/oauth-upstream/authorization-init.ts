@@ -489,8 +489,13 @@ function resolveResourceIndicator(
     const isHttp =
       parsedResource.protocol === "http:" ||
       parsedResource.protocol === "https:";
-    // RFC 8707 §2: resource URIs MUST NOT include a fragment component.
-    if (isHttp && parsedResource.hash === "") {
+    // RFC 8707 §2: resource URIs MUST NOT include a fragment component
+    // (including a bare trailing "#", which WHATWG URL normalizes to hash === "").
+    if (
+      isHttp &&
+      parsedResource.hash === "" &&
+      !configuredResource.includes("#")
+    ) {
       allowed = checkResourceAllowed({
         requestedResource: resourceUrlFromServerUrl(serverUrl),
         configuredResource,
