@@ -660,6 +660,28 @@ export const createServer = async (
       throw new Error(`Server UUID not found for tool: ${name}`);
     }
 
+    if (clientForTool.evictedForOAuthRefresh) {
+      try {
+        const effectiveParams = await resolveEffectiveParams(serverUuid);
+        if (effectiveParams) {
+          const fresh = await mcpServerPool.getSession(
+            sessionId,
+            serverUuid,
+            effectiveParams,
+            namespaceUuid,
+            { skipRefreshOn401: true },
+          );
+          if (fresh) {
+            clientForTool = fresh;
+            toolToClient[name] = fresh;
+            repointServerClients(serverUuid, fresh);
+          }
+        }
+      } catch {
+        // Proceed with existing session; normal call/recovery path handles errors.
+      }
+    }
+
     const abortController = new AbortController();
 
     // Get configurable timeout values
@@ -700,6 +722,7 @@ export const createServer = async (
         serverName:
           clientForTool.client.getServerVersion()?.name || serverPrefix,
         session: clientForTool,
+        retryOnEvictionDisconnect: false,
         attempt: (active) => callOnce(active) as Promise<CallToolResult>,
         onFreshSession: (fresh) => {
           clientForTool = fresh;

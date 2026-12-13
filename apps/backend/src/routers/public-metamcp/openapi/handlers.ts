@@ -197,6 +197,7 @@ export const createOriginalCallToolHandler = (): CallToolHandler => {
           targetServerName ||
           serverPrefix,
         session: activeSession,
+        retryOnEvictionDisconnect: false,
         attempt: (active) =>
           active.client.request(
             {

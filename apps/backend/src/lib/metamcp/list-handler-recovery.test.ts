@@ -302,7 +302,7 @@ describe("requestWithSessionRecovery", () => {
       expect(attempt).toHaveBeenCalledTimes(1);
     });
 
-    it("recovers once without re-invalidating when session.evictedForOAuthRefresh is true and attempt fails with Connection closed (-32000)", async () => {
+    it("recovers once without re-invalidating when session.evictedForOAuthRefresh is true on a read operation (tools/list) and attempt fails with Connection closed (-32000)", async () => {
       const evicted = makeSession("evicted");
       evicted.evictedForOAuthRefresh = true;
       const fresh = makeSession("fresh");
@@ -322,21 +322,17 @@ describe("requestWithSessionRecovery", () => {
       const attempt = vi
         .fn()
         .mockRejectedValueOnce(connClosedErr)
-        .mockResolvedValueOnce({
-          content: [{ type: "text", text: "recovered" }],
-        });
+        .mockResolvedValueOnce(["tool-a"]);
 
       const result = await requestWithSessionRecovery({
         ...baseOpts(pool, evicted),
         params: httpParams,
-        operation: "tools/call (oauth-server__ping)",
+        operation: "tools/list",
         attempt,
         onFreshSession,
       });
 
-      expect(result).toEqual({
-        content: [{ type: "text", text: "recovered" }],
-      });
+      expect(result).toEqual(["tool-a"]);
       expect(pool.recoverOAuthForServer).not.toHaveBeenCalled();
       expect(pool.invalidateServerConnection).not.toHaveBeenCalled();
       expect(pool.invalidateStaleServerConnection).not.toHaveBeenCalled();
@@ -351,7 +347,7 @@ describe("requestWithSessionRecovery", () => {
       expect(attempt).toHaveBeenCalledTimes(2);
     });
 
-    it("recovers once when session.evictedForOAuthRefresh is true and attempt fails with AbortError", async () => {
+    it("recovers once when session.evictedForOAuthRefresh is true on a read operation (resources/read) and attempt fails with AbortError", async () => {
       const evicted = makeSession("evicted");
       evicted.evictedForOAuthRefresh = true;
       const fresh = makeSession("fresh");
@@ -366,17 +362,106 @@ describe("requestWithSessionRecovery", () => {
       const attempt = vi
         .fn()
         .mockRejectedValueOnce(abortErr)
-        .mockResolvedValueOnce("ok");
+        .mockResolvedValueOnce({
+          contents: [{ uri: "mem://item", text: "ok" }],
+        });
 
       const result = await requestWithSessionRecovery({
         ...baseOpts(pool, evicted),
         params: httpParams,
+        operation: "resources/read",
         attempt,
       });
 
-      expect(result).toBe("ok");
+      expect(result).toEqual({ contents: [{ uri: "mem://item", text: "ok" }] });
       expect(pool.invalidateServerConnection).not.toHaveBeenCalled();
       expect(attempt).toHaveBeenCalledTimes(2);
+    });
+
+    it("does NOT retry tools/call on Connection closed (-32000) or AbortError after OAuth eviction, but still repoints session best-effort", async () => {
+      for (const makeDisconnectError of [
+        () =>
+          Object.assign(new Error("MCP error -32000: Connection closed"), {
+            code: -32000,
+          }),
+        () => {
+          const err = new Error("The operation was aborted");
+          err.name = "AbortError";
+          return err;
+        },
+      ]) {
+        const evicted = makeSession("evicted");
+        evicted.evictedForOAuthRefresh = true;
+        const fresh = makeSession("fresh");
+        const pool: RecoverySessionPool = {
+          invalidateServerConnection: vi.fn(),
+          invalidateStaleServerConnection: vi.fn(),
+          getSession: vi.fn().mockResolvedValue(fresh),
+          recoverOAuthForServer: vi.fn(),
+        };
+        const onFreshSession = vi.fn();
+        const disconnectErr = makeDisconnectError();
+        let executions = 0;
+        const attempt = vi.fn(async () => {
+          executions += 1;
+          throw disconnectErr;
+        });
+
+        await expect(
+          requestWithSessionRecovery({
+            ...baseOpts(pool, evicted),
+            params: httpParams,
+            operation: "tools/call (oauth-server__mutate)",
+            retryOnEvictionDisconnect: false,
+            attempt,
+            onFreshSession,
+          }),
+        ).rejects.toBe(disconnectErr);
+
+        expect(executions).toBe(1);
+        expect(attempt).toHaveBeenCalledTimes(1);
+        expect(pool.recoverOAuthForServer).not.toHaveBeenCalled();
+        expect(pool.invalidateServerConnection).not.toHaveBeenCalled();
+        expect(pool.invalidateStaleServerConnection).not.toHaveBeenCalled();
+        expect(pool.getSession).toHaveBeenCalledWith(
+          "session-abc",
+          "server-1",
+          httpParams,
+          "ns-1",
+          { skipRefreshOn401: true },
+        );
+        expect(onFreshSession).toHaveBeenCalledWith(fresh);
+      }
+    });
+
+    it("does NOT trigger OAuth refresh or retry when tools/call fails with JSON-RPC -32602 Invalid record 401", async () => {
+      const stale = makeSession("stale");
+      const pool: RecoverySessionPool = {
+        invalidateServerConnection: vi.fn(),
+        invalidateStaleServerConnection: vi.fn(),
+        getSession: vi.fn(),
+        recoverOAuthForServer: vi.fn(),
+      };
+      const appErr = Object.assign(
+        new Error("MCP error -32602: Invalid record 401"),
+        { code: -32602 },
+      );
+      const attempt = vi.fn().mockRejectedValue(appErr);
+
+      await expect(
+        requestWithSessionRecovery({
+          ...baseOpts(pool, stale),
+          params: httpParams,
+          operation: "tools/call (oauth-server__mutate)",
+          retryOnEvictionDisconnect: false,
+          attempt,
+        }),
+      ).rejects.toBe(appErr);
+
+      expect(attempt).toHaveBeenCalledTimes(1);
+      expect(pool.recoverOAuthForServer).not.toHaveBeenCalled();
+      expect(pool.invalidateServerConnection).not.toHaveBeenCalled();
+      expect(pool.getSession).not.toHaveBeenCalled();
     });
 
     it("does NOT retry non-disconnect application errors (e.g. -32602 Invalid params) even when evictedForOAuthRefresh is true", async () => {

@@ -584,4 +584,68 @@ describe("isUpstreamUnauthorizedError", () => {
     const wrapped = new Error("Tool execution failed", { cause: root });
     expect(isUpstreamUnauthorizedError(wrapped)).toBe(true);
   });
+
+  it("does NOT classify JSON-RPC application errors with 401 or unauthorized in message as auth errors", () => {
+    expect(
+      isUpstreamUnauthorizedError(
+        Object.assign(new Error("MCP error -32602: Invalid record 401"), {
+          code: -32602,
+        }),
+      ),
+    ).toBe(false);
+    expect(
+      isUpstreamUnauthorizedError({
+        name: "McpError",
+        code: -32602,
+        message: "Invalid record 401",
+      }),
+    ).toBe(false);
+    expect(
+      isUpstreamUnauthorizedError({
+        name: "McpError",
+        message: "unauthorized action 401",
+      }),
+    ).toBe(false);
+    expect(isUpstreamUnauthorizedError(new Error("Invalid record 401"))).toBe(
+      false,
+    );
+    expect(
+      isUpstreamUnauthorizedError(
+        new Error("MCP error -32602: Invalid record 401"),
+      ),
+    ).toBe(false);
+    expect(
+      isUpstreamUnauthorizedError(
+        Object.assign(
+          new Error("MCP error -32602: Invalid record unauthorized"),
+          { code: -32602 },
+        ),
+      ),
+    ).toBe(false);
+    expect(
+      isUpstreamUnauthorizedError(
+        new Error("User is unauthorized for record 401"),
+      ),
+    ).toBe(false);
+  });
+
+  it("still detects 401 in .cause even when outer wrapper carries JSON-RPC code -32603", () => {
+    const causeWithCode = Object.assign(new Error("Token expired"), {
+      code: 401,
+    });
+    const wrapperWithCode = Object.assign(
+      new Error("MCP error -32603: Internal error"),
+      { code: -32603, cause: causeWithCode },
+    );
+    expect(isUpstreamUnauthorizedError(wrapperWithCode)).toBe(true);
+
+    const causeWithStatus = Object.assign(new Error("Unauthorized"), {
+      status: 401,
+    });
+    const wrapperWithStatus = Object.assign(
+      new Error("MCP error -32603: Internal error"),
+      { code: -32603, cause: causeWithStatus },
+    );
+    expect(isUpstreamUnauthorizedError(wrapperWithStatus)).toBe(true);
+  });
 });

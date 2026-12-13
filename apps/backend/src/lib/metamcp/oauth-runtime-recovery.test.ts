@@ -197,7 +197,16 @@ interface UpstreamController {
   failRefreshBody: Record<string, unknown> | null;
   tokenPostCount: number;
   mcpRequests: Array<{ method: string; authHeader?: string; status: number }>;
+  toolsCallJsonRpcError: { code: number; message: string } | null;
   onToolsCall?: (rpc: {
+    method: string;
+    params?: {
+      name?: string;
+      arguments?: Record<string, unknown>;
+      uri?: string;
+    };
+  }) => Promise<void>;
+  onResourcesRead?: (rpc: {
     method: string;
     params?: {
       name?: string;
@@ -225,6 +234,7 @@ async function startUpstreamServer(): Promise<UpstreamController> {
     failRefreshBody: null,
     tokenPostCount: 0,
     mcpRequests: [],
+    toolsCallJsonRpcError: null,
     close: async () => {
       for (const stream of sseStreams) {
         stream.end();
@@ -287,6 +297,21 @@ async function startUpstreamServer(): Promise<UpstreamController> {
         };
         break;
       case "tools/call":
+        if (ctrl.toolsCallJsonRpcError) {
+          ctrl.mcpRequests.push({
+            method: rpc.method,
+            authHeader,
+            status: 200,
+          });
+          return {
+            status: 200,
+            payload: {
+              jsonrpc: "2.0",
+              id: rpc.id,
+              error: ctrl.toolsCallJsonRpcError,
+            },
+          };
+        }
         result = {
           content: [
             {
@@ -427,6 +452,9 @@ async function startUpstreamServer(): Promise<UpstreamController> {
         };
         if (rpc.method === "tools/call" && ctrl.onToolsCall) {
           await ctrl.onToolsCall(rpc);
+        }
+        if (rpc.method === "resources/read" && ctrl.onResourcesRead) {
+          await ctrl.onResourcesRead(rpc);
         }
         const rejectedForToolsCall =
           rpc.method === "tools/call" &&
@@ -974,9 +1002,15 @@ describe("Runtime OAuth 401 refresh over pooled HTTP/SSE connections", () => {
     }
   });
 
-  it("recovers an in-flight concurrent request whose transport is closed mid-flight by invalidateStaleOAuthConnections", async () => {
-    const clientA = await connectProxyClient(NS_UUID, "session-inflight-A");
-    const clientB = await connectProxyClient(NS_UUID, "session-inflight-B");
+  it("recovers an in-flight concurrent read request (resources/read) whose transport is closed mid-flight by invalidateStaleOAuthConnections", async () => {
+    const clientA = await connectProxyClient(
+      NS_UUID,
+      "session-inflight-read-A",
+    );
+    const clientB = await connectProxyClient(
+      NS_UUID,
+      "session-inflight-read-B",
+    );
 
     let releaseSlow!: () => void;
     const slowGate = new Promise<void>((resolve) => {
@@ -989,26 +1023,23 @@ describe("Runtime OAuth 401 refresh over pooled HTTP/SSE connections", () => {
 
     try {
       await clientA.client.listTools();
-      await clientB.client.listTools();
+      await clientB.client.listResources();
 
       // Expire AT_1 upstream.
       upstream.acceptedAccessTokens.delete("AT_initial_secret_token");
 
-      // Delay ONLY the initial in-flight Request B attempt at the upstream so Request A
-      // finishes refreshing + closing Request B's transport mid-flight before it responds.
+      // Delay ONLY the initial in-flight readResource attempt at the upstream so
+      // Request A finishes refreshing + closing Request B's transport mid-flight.
       let blockedSlowOnce = false;
-      upstream.onToolsCall = async (rpc) => {
-        if (!blockedSlowOnce && rpc.params?.arguments?.slow === true) {
+      upstream.onResourcesRead = async () => {
+        if (!blockedSlowOnce) {
           blockedSlowOnce = true;
           markSlowEntered();
           await slowGate;
         }
       };
 
-      const requestBPromise = clientB.client.callTool({
-        name: "oauthsrv__ping",
-        arguments: { slow: true },
-      });
+      const readPromise = clientB.client.readResource({ uri: "mem://item" });
 
       await slowEntered;
 
@@ -1025,9 +1056,93 @@ describe("Runtime OAuth 401 refresh over pooled HTTP/SSE connections", () => {
         },
       ]);
 
-      // Request B's mid-flight disconnect recovers with AT_2 without a 2nd refresh.
-      const resB = await requestBPromise;
-      expect(resB.content).toEqual([
+      // In-flight read recovers with AT_2 without a 2nd refresh.
+      const readRes = await readPromise;
+      expect(readRes.contents[0]).toMatchObject({
+        uri: "mem://item",
+        text: "data",
+      });
+      expect(upstream.tokenPostCount).toBe(1);
+    } finally {
+      upstream.onResourcesRead = undefined;
+      releaseSlow();
+      await clientA.close();
+      await clientB.close();
+    }
+  });
+
+  it("does NOT replay an in-flight mutating tools/call interrupted mid-flight by OAuth eviction, and succeeds on the next call using AT_2", async () => {
+    const clientA = await connectProxyClient(
+      NS_UUID,
+      "session-inflight-call-A",
+    );
+    const clientB = await connectProxyClient(
+      NS_UUID,
+      "session-inflight-call-B",
+    );
+
+    let releaseSlow!: () => void;
+    const slowGate = new Promise<void>((resolve) => {
+      releaseSlow = resolve;
+    });
+    let markSlowEntered!: () => void;
+    const slowEntered = new Promise<void>((resolve) => {
+      markSlowEntered = resolve;
+    });
+    let sideEffectCount = 0;
+
+    try {
+      await clientA.client.listTools();
+      await clientB.client.listTools();
+
+      // Expire AT_1 upstream.
+      upstream.acceptedAccessTokens.delete("AT_initial_secret_token");
+
+      // Simulate a side-effecting upstream tools/call that starts executing
+      // BEFORE Request A triggers OAuth eviction and closes Request B's transport.
+      upstream.onToolsCall = async (rpc) => {
+        if (rpc.params?.arguments?.mutate === true) {
+          sideEffectCount += 1;
+          markSlowEntered();
+          await slowGate;
+        }
+      };
+
+      const requestBPromise = clientB.client.callTool({
+        name: "oauthsrv__ping",
+        arguments: { mutate: true },
+      });
+      // Attach rejection expectation before awaiting clientA so Node/Vitest does
+      // not flag the mid-flight eviction rejection as unhandled across awaits.
+      const requestBExpectation = expect(requestBPromise).rejects.toThrow();
+
+      await slowEntered;
+
+      // Request A gets immediate 401 -> refreshes AT_1 -> AT_2 -> evicts & closes
+      // Request B's in-flight transport -> succeeds.
+      const resA = await clientA.client.callTool({
+        name: "oauthsrv__ping",
+        arguments: {},
+      });
+      expect(resA.content).toEqual([
+        {
+          type: "text",
+          text: "tool:ping:auth=Bearer AT_refreshed_secret_token",
+        },
+      ]);
+
+      // Request B must reject rather than replaying a potentially executed mutation.
+      await requestBExpectation;
+      expect(sideEffectCount).toBe(1);
+      expect(upstream.tokenPostCount).toBe(1);
+
+      // Subsequent tools/call on clientB uses the repointed fresh session with AT_2.
+      upstream.onToolsCall = undefined;
+      const followUp = await clientB.client.callTool({
+        name: "oauthsrv__ping",
+        arguments: {},
+      });
+      expect(followUp.content).toEqual([
         {
           type: "text",
           text: "tool:ping:auth=Bearer AT_refreshed_secret_token",
@@ -1039,6 +1154,35 @@ describe("Runtime OAuth 401 refresh over pooled HTTP/SSE connections", () => {
       releaseSlow();
       await clientA.close();
       await clientB.close();
+    }
+  });
+
+  it("propagates JSON-RPC application error (-32602 Invalid record 401) without OAuth refresh or retry", async () => {
+    const proxyClient = await connectProxyClient(NS_UUID, "session-app-32602");
+
+    try {
+      await proxyClient.client.listTools();
+
+      upstream.toolsCallJsonRpcError = {
+        code: -32602,
+        message: "Invalid record 401",
+      };
+
+      await expect(
+        proxyClient.client.callTool({
+          name: "oauthsrv__ping",
+          arguments: {},
+        }),
+      ).rejects.toThrow(/Invalid record 401/);
+
+      expect(upstream.tokenPostCount).toBe(0);
+      const toolCalls = upstream.mcpRequests.filter(
+        (r) => r.method === "tools/call",
+      );
+      expect(toolCalls).toHaveLength(1);
+    } finally {
+      upstream.toolsCallJsonRpcError = null;
+      await proxyClient.close();
     }
   });
 

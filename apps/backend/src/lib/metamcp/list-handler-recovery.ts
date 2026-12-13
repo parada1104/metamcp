@@ -65,6 +65,12 @@ export interface RequestWithSessionRecoveryOptions<T> {
    * repoint tool/prompt/resource maps to the new client.
    */
   onFreshSession?: (session: ConnectedClient) => void;
+  /**
+   * Whether a mid-flight disconnect triggered by concurrent OAuth eviction
+   * may automatically replay `attempt`. Defaults to `false` for `tools/call`
+   * (non-idempotent side-effect risk) and `true` for read operations.
+   */
+  retryOnEvictionDisconnect?: boolean;
 }
 
 const MAX_EVICTION_CAUSE_DEPTH = 8;
@@ -198,6 +204,39 @@ export async function requestWithSessionRecovery<T>(
       opts.session.evictedForOAuthRefresh &&
       isEvictionDisconnectError(error)
     ) {
+      const allowEvictionDisconnectRetry =
+        opts.retryOnEvictionDisconnect ??
+        !opts.operation.startsWith("tools/call");
+
+      if (!allowEvictionDisconnectRetry) {
+        logger.info(
+          `[oauth] skipping retry after OAuth eviction disconnect for ${opts.operation} on ${opts.serverName} ` +
+            `(${opts.serverUuid}) because operation may have side effects`,
+        );
+
+        if (opts.onFreshSession) {
+          try {
+            const params = opts.params ?? (await opts.resolveParams?.());
+            if (params) {
+              const fresh = await opts.pool.getSession(
+                opts.sessionId,
+                opts.serverUuid,
+                params,
+                opts.namespaceUuid,
+                { skipRefreshOn401: true },
+              );
+              if (fresh) {
+                opts.onFreshSession(fresh);
+              }
+            }
+          } catch {
+            // Best-effort cache repoint only; never replay attempt.
+          }
+        }
+
+        throw error;
+      }
+
       const params = opts.params ?? (await opts.resolveParams?.());
       if (!params) {
         throw new Error(
