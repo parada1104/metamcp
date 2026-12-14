@@ -3,10 +3,22 @@ import { ServerParameters } from "@repo/zod-types";
 import logger from "@/utils/logger";
 
 import { configService } from "../config.service";
-import { ConnectedClient, connectMetaMcpClient } from "./client";
+import type { RefreshResult } from "../oauth-upstream/refresh-on-401";
+import { redactToken } from "../oauth-upstream/token-exchange";
+import {
+  ConnectedClient,
+  connectMetaMcpClient,
+  ConnectMetaMcpClientOptions,
+} from "./client";
 import { serverRequiresForwardedHeaders } from "./header-forwarding";
 import { metamcpLogStore } from "./log-store";
 import { serverErrorTracker } from "./server-error-tracker";
+
+export interface OAuthServerRecoveryResult {
+  recovered: boolean;
+  refresh: RefreshResult;
+  oauthTokens?: NonNullable<ServerParameters["oauth_tokens"]>;
+}
 
 export interface McpServerPoolStatus {
   idle: number;
@@ -43,6 +55,22 @@ export class McpServerPool {
   // any in-flight createIdleSession / createIdleSessionAsync that resolves with a
   // stale generation knows to discard its result instead of storing it.
   private idleSessionGenerations: Record<string, number> = {};
+
+  // Single-flight OAuth 401 recovery per server UUID: collapses concurrent
+  // runtime 401s into one refresh + stale-connection eviction pass.
+  private inFlightOAuthRecoveries: Map<string, Promise<RefreshResult>> =
+    new Map();
+
+  // Tracks the most recent in-process OAuth token rotation per server UUID so
+  // concurrent callers holding pre-refresh ServerParameters don't overwrite
+  // serverParamsCache or spawn new connections with the expired access_token.
+  private latestRefreshedOAuthTokens: Record<
+    string,
+    {
+      supersededAccessTokens: Set<string>;
+      tokens: NonNullable<ServerParameters["oauth_tokens"]>;
+    }
+  > = {};
 
   // Session cleanup timer
   private cleanupTimer: NodeJS.Timeout | null = null;
@@ -172,9 +200,27 @@ export class McpServerPool {
     serverUuid: string,
     params: ServerParameters,
     namespaceUuid?: string,
+    options?: ConnectMetaMcpClientOptions,
   ): Promise<ConnectedClient | undefined> {
+    let effectiveParams = params;
+    const latestRefresh = this.latestRefreshedOAuthTokens[serverUuid];
+    if (latestRefresh) {
+      const incomingToken = params.oauth_tokens?.access_token;
+      if (!incomingToken) {
+        delete this.latestRefreshedOAuthTokens[serverUuid];
+      } else if (latestRefresh.supersededAccessTokens.has(incomingToken)) {
+        effectiveParams = {
+          ...params,
+          oauth_tokens: latestRefresh.tokens,
+        };
+      } else if (incomingToken !== latestRefresh.tokens.access_token) {
+        // DB/UI moved to an even newer token (e.g. manual re-auth).
+        delete this.latestRefreshedOAuthTokens[serverUuid];
+      }
+    }
+
     // Update server params cache
-    this.serverParamsCache[serverUuid] = params;
+    this.serverParamsCache[serverUuid] = effectiveParams;
 
     // Check if we already have an active session for this sessionId and server
     if (this.activeSessions[sessionId]?.[serverUuid]) {
@@ -193,7 +239,7 @@ export class McpServerPool {
     // Check if we have an idle session for this server that we can convert.
     // Skip idle reuse for servers with forward_headers since each client may
     // need unique credentials forwarded to the backend MCP server.
-    if (!serverRequiresForwardedHeaders(params)) {
+    if (!serverRequiresForwardedHeaders(effectiveParams)) {
       const idleClient = this.idleSessions[serverUuid];
       if (idleClient) {
         // Convert idle session to active session
@@ -206,7 +252,7 @@ export class McpServerPool {
         );
 
         // Create a new idle session to replace the one we just used (ASYNC - NON-BLOCKING)
-        this.createIdleSessionAsync(serverUuid, params, namespaceUuid);
+        this.createIdleSessionAsync(serverUuid, effectiveParams, namespaceUuid);
 
         return idleClient;
       }
@@ -226,7 +272,11 @@ export class McpServerPool {
       }
     }
 
-    const newClient = await this.createNewConnection(params, namespaceUuid);
+    const newClient = await this.createNewConnection(
+      effectiveParams,
+      namespaceUuid,
+      options,
+    );
     if (!newClient) {
       return undefined;
     }
@@ -237,7 +287,7 @@ export class McpServerPool {
     if (this.activeSessions[sessionId]?.[serverUuid]) {
       newClient.cleanup().catch((error) => {
         logger.error(
-          `Error cleaning up duplicate connection for server ${params.uuid}:`,
+          `Error cleaning up duplicate connection for server ${effectiveParams.uuid}:`,
           error,
         );
       });
@@ -254,8 +304,8 @@ export class McpServerPool {
     // Only pre-warm idle pool for servers that don't require forwarded headers.
     // Idle sessions are created without per-client headers, so they can't be
     // reused when per-client header forwarding is configured.
-    if (!serverRequiresForwardedHeaders(params)) {
-      this.createIdleSessionAsync(serverUuid, params, namespaceUuid);
+    if (!serverRequiresForwardedHeaders(effectiveParams)) {
+      this.createIdleSessionAsync(serverUuid, effectiveParams, namespaceUuid);
     }
 
     return newClient;
@@ -267,6 +317,7 @@ export class McpServerPool {
   private async createNewConnection(
     params: ServerParameters,
     namespaceUuid?: string,
+    options?: ConnectMetaMcpClientOptions,
   ): Promise<ConnectedClient | undefined> {
     // Check connection limit before attempting to create
     if (!this.canCreateConnection()) {
@@ -320,9 +371,17 @@ export class McpServerPool {
           });
         }
       },
+      options,
     );
     if (!connectedClient) {
       return undefined;
+    }
+
+    if (
+      !connectedClient.oauthAccessToken &&
+      params.oauth_tokens?.access_token
+    ) {
+      connectedClient.oauthAccessToken = params.oauth_tokens.access_token;
     }
 
     return connectedClient;
@@ -598,6 +657,8 @@ export class McpServerPool {
         (this.idleSessionGenerations[uuid] ?? 0) + 1;
     }
     this.creatingIdleSessions.clear();
+    this.inFlightOAuthRecoveries.clear();
+    this.latestRefreshedOAuthTokens = {};
 
     // Clear cleanup timer
     if (this.cleanupTimer) {
@@ -724,60 +785,74 @@ export class McpServerPool {
   async invalidateServerConnection(
     sessionId: string,
     serverUuid: string,
+    staleClient?: ConnectedClient,
   ): Promise<void> {
+    if (staleClient) {
+      const hasStaleInActive = Object.values(this.activeSessions).some(
+        (servers) => servers[serverUuid] === staleClient,
+      );
+      const hasStaleInIdle = this.idleSessions[serverUuid] === staleClient;
+      const hasAnySlot =
+        Boolean(this.idleSessions[serverUuid]) ||
+        Object.values(this.activeSessions).some((servers) =>
+          Boolean(servers[serverUuid]),
+        );
+      if (hasAnySlot && !hasStaleInActive && !hasStaleInIdle) {
+        logger.info(
+          `Skipping pool invalidation for ${serverUuid} (session ${sessionId}): stale client was already replaced`,
+        );
+        return;
+      }
+    }
+
     // Collect every doomed ConnectedClient across all active sessions plus
-    // the idle slot, dropping the map entries as we go.
-    const cleanupPromises: Promise<void>[] = [];
+    // the idle slot, dropping the map entries as we go. Deduplicate with a Set
+    // so a client shared via per-server cap is only cleaned up once.
+    const doomedClients = new Set<ConnectedClient>();
 
     for (const [sid, sessionServers] of Object.entries(this.activeSessions)) {
       const cachedClient = sessionServers[serverUuid];
       if (!cachedClient) {
         continue;
       }
-      // Each cleanup is wrapped so one failure can't strand the rest — we
-      // WANT every stale slot dropped from the map regardless.
-      cleanupPromises.push(
-        (async () => {
-          try {
-            await cachedClient.cleanup();
-          } catch (error) {
-            logger.error(
-              `Error cleaning up invalidated active session ${sid}/${serverUuid}:`,
-              error,
-            );
-          }
-        })(),
-      );
+      doomedClients.add(cachedClient);
       delete sessionServers[serverUuid];
       this.sessionToServers[sid]?.delete(serverUuid);
     }
 
     const idleClient = this.idleSessions[serverUuid];
     if (idleClient) {
-      cleanupPromises.push(
-        (async () => {
-          try {
-            await idleClient.cleanup();
-          } catch (error) {
-            logger.error(
-              `Error cleaning up invalidated idle session for ${serverUuid}:`,
-              error,
-            );
-          }
-        })(),
-      );
+      doomedClients.add(idleClient);
       delete this.idleSessions[serverUuid];
     }
 
-    // Drop the in-flight idle-creation guard so the recovery's getSession
-    // call isn't blocked from spawning a fresh connection.
+    // Bump idle generation and drop the in-flight idle-creation guard so any
+    // pre-invalidation idle creation discards its stale result and recovery's
+    // getSession call isn't blocked from spawning a fresh connection.
+    this.idleSessionGenerations[serverUuid] =
+      (this.idleSessionGenerations[serverUuid] ?? 0) + 1;
     this.creatingIdleSessions.delete(serverUuid);
 
-    await Promise.all(cleanupPromises);
+    for (const client of doomedClients) {
+      client.evictedForOAuthRefresh = true;
+    }
 
-    if (cleanupPromises.length > 0) {
+    await Promise.all(
+      Array.from(doomedClients).map(async (client) => {
+        try {
+          await client.cleanup();
+        } catch (error) {
+          logger.error(
+            `Error cleaning up invalidated connection for ${serverUuid}:`,
+            error,
+          );
+        }
+      }),
+    );
+
+    if (doomedClients.size > 0) {
       logger.warn(
-        `Invalidated ${cleanupPromises.length} pooled backend connection(s) for server ${serverUuid} ` +
+        `Invalidated ${doomedClients.size} pooled backend connection(s) for server ${serverUuid} ` +
           `(triggered by session ${sessionId}; cascaded across every active + idle slot for this serverUuid)`,
       );
     } else {
@@ -785,6 +860,184 @@ export class McpServerPool {
         `Invalidated pooled backend connection for server ${serverUuid} (session ${sessionId}) — no clients were cached`,
       );
     }
+  }
+
+  /**
+   * Invalidate pooled connections only if the caller's staleClient is still
+   * cached (or no replacement exists yet). Prevents a late error on an evicted
+   * client reference from tearing down a fresh replacement connection.
+   */
+  async invalidateStaleServerConnection(
+    sessionId: string,
+    serverUuid: string,
+    staleClient: ConnectedClient,
+  ): Promise<void> {
+    await this.invalidateServerConnection(sessionId, serverUuid, staleClient);
+  }
+
+  /**
+   * Drop only pooled connections for `serverUuid` whose OAuth access_token is
+   * stale compared to `newAccessToken`. Any connection already built with
+   * `newAccessToken` is preserved.
+   */
+  private async invalidateStaleOAuthConnections(
+    serverUuid: string,
+    newAccessToken: string,
+  ): Promise<void> {
+    const doomedClients = new Set<ConnectedClient>();
+
+    for (const [sid, sessionServers] of Object.entries(this.activeSessions)) {
+      const cachedClient = sessionServers[serverUuid];
+      if (!cachedClient || cachedClient.oauthAccessToken === newAccessToken) {
+        continue;
+      }
+      doomedClients.add(cachedClient);
+      delete sessionServers[serverUuid];
+      this.sessionToServers[sid]?.delete(serverUuid);
+    }
+
+    const idleClient = this.idleSessions[serverUuid];
+    if (idleClient && idleClient.oauthAccessToken !== newAccessToken) {
+      doomedClients.add(idleClient);
+      delete this.idleSessions[serverUuid];
+    }
+
+    this.idleSessionGenerations[serverUuid] =
+      (this.idleSessionGenerations[serverUuid] ?? 0) + 1;
+    this.creatingIdleSessions.delete(serverUuid);
+
+    for (const client of doomedClients) {
+      client.evictedForOAuthRefresh = true;
+    }
+
+    await Promise.all(
+      Array.from(doomedClients).map(async (client) => {
+        try {
+          await client.cleanup();
+        } catch (error) {
+          logger.error(
+            `Error cleaning up stale OAuth connection for server ${serverUuid}:`,
+            error,
+          );
+        }
+      }),
+    );
+
+    if (doomedClients.size > 0) {
+      logger.info(
+        `[oauth] invalidated ${doomedClients.size} stale pooled connection(s) for server ${serverUuid} ` +
+          `(access_token=${redactToken(newAccessToken)})`,
+      );
+    }
+  }
+
+  /**
+   * Single-flight OAuth 401 recovery per serverUuid:
+   * refreshes upstream tokens (or reuses already-rotated tokens in oauth_sessions)
+   * and evicts stale pooled active/idle connections for the server.
+   */
+  async recoverOAuthForServer(
+    serverUuid: string,
+    params: ServerParameters,
+    staleClient?: ConnectedClient,
+  ): Promise<OAuthServerRecoveryResult> {
+    const toOAuthTokens = (
+      tokens: NonNullable<RefreshResult["tokens"]>,
+    ): NonNullable<ServerParameters["oauth_tokens"]> => ({
+      access_token: tokens.access_token,
+      token_type: tokens.token_type,
+      expires_in: tokens.expires_in,
+      scope: typeof tokens.scope === "string" ? tokens.scope : undefined,
+      refresh_token:
+        typeof tokens.refresh_token === "string"
+          ? tokens.refresh_token
+          : undefined,
+    });
+
+    let inFlight = this.inFlightOAuthRecoveries.get(serverUuid);
+    if (!inFlight) {
+      const staleAccessToken =
+        staleClient?.oauthAccessToken ?? params.oauth_tokens?.access_token;
+
+      inFlight = (async () => {
+        try {
+          const { tryRefreshUpstreamTokens } =
+            await import("../oauth-upstream/refresh-on-401");
+          const refresh = await tryRefreshUpstreamTokens(
+            {
+              uuid: serverUuid,
+              name: params.name,
+              url: params.url,
+            },
+            { staleAccessToken },
+          );
+
+          if (refresh.status === "refreshed" && refresh.tokens) {
+            const oauthTokens = toOAuthTokens(refresh.tokens);
+            const existing = this.latestRefreshedOAuthTokens[serverUuid];
+            const superseded = new Set<string>(
+              existing?.supersededAccessTokens,
+            );
+            if (
+              existing?.tokens.access_token &&
+              existing.tokens.access_token !== oauthTokens.access_token
+            ) {
+              superseded.add(existing.tokens.access_token);
+            }
+            if (
+              staleAccessToken &&
+              staleAccessToken !== oauthTokens.access_token
+            ) {
+              superseded.add(staleAccessToken);
+            }
+            superseded.delete(oauthTokens.access_token);
+            while (superseded.size > 16) {
+              const oldest = superseded.values().next().value;
+              if (oldest === undefined) break;
+              superseded.delete(oldest);
+            }
+            this.latestRefreshedOAuthTokens[serverUuid] = {
+              supersededAccessTokens: superseded,
+              tokens: oauthTokens,
+            };
+            if (this.serverParamsCache[serverUuid]) {
+              this.serverParamsCache[serverUuid] = {
+                ...this.serverParamsCache[serverUuid],
+                oauth_tokens: oauthTokens,
+              };
+            }
+            await this.invalidateStaleOAuthConnections(
+              serverUuid,
+              oauthTokens.access_token,
+            );
+          }
+
+          return refresh;
+        } finally {
+          this.inFlightOAuthRecoveries.delete(serverUuid);
+        }
+      })();
+
+      this.inFlightOAuthRecoveries.set(serverUuid, inFlight);
+    } else {
+      logger.info(
+        `[oauth] runtime 401 recovery already in flight for server ${serverUuid}; joining`,
+      );
+    }
+
+    const refresh = await inFlight;
+    if (refresh.status === "refreshed" && refresh.tokens) {
+      return {
+        recovered: true,
+        refresh,
+        oauthTokens: toOAuthTokens(refresh.tokens),
+      };
+    }
+
+    return {
+      recovered: false,
+      refresh,
+    };
   }
 
   /**
@@ -874,8 +1127,9 @@ export class McpServerPool {
       (this.idleSessionGenerations[serverUuid] ?? 0) + 1;
     this.creatingIdleSessions.delete(serverUuid);
 
-    // Remove from server params cache
+    // Remove from server params cache and refreshed OAuth cache
     delete this.serverParamsCache[serverUuid];
+    delete this.latestRefreshedOAuthTokens[serverUuid];
   }
 
   /**

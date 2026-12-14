@@ -337,40 +337,118 @@ const INVALID_TOKEN_OAUTH_ERROR_CODES = [
 // is treated as a legitimate permission denial — refreshing the token
 // won't make it go away, and burning a rotating refresh_token on it
 // would be worse than no-op.
-export function isUpstreamUnauthorizedError(error: unknown): boolean {
-  if (!error) return false;
-  if (
-    typeof error === "object" &&
-    "name" in error &&
-    (error as { name?: string }).name === "UnauthorizedError"
-  ) {
+const MAX_AUTH_ERROR_CAUSE_DEPTH = 8;
+
+function hasOAuth403Challenge(message: string): boolean {
+  const codes = INVALID_TOKEN_OAUTH_ERROR_CODES.join("|");
+  const oauthEnvelope = new RegExp(`"error"\\s*:\\s*"(?:${codes})"`);
+  if (oauthEnvelope.test(message)) return true;
+  // The SDK error message may serialize the response headers in any
+  // shape (raw `WWW-Authenticate: Bearer ...`, JSON-encoded headers
+  // object, etc.). Co-occurrence of both tokens is a sufficiently
+  // narrow heuristic for "this 403 came back with a Bearer challenge".
+  return /WWW-Authenticate/i.test(message) && /\bBearer\b/.test(message);
+}
+
+function nodeIsUnauthorizedError(node: unknown): boolean {
+  if (!node || typeof node !== "object") {
+    return false;
+  }
+
+  const record = node as {
+    name?: unknown;
+    code?: unknown;
+    status?: unknown;
+    message?: unknown;
+  };
+
+  if (record.name === "UnauthorizedError") {
     return true;
   }
-  if (!(error instanceof Error)) return false;
-
-  const message = error.message;
 
   // SDK transport errors (StreamableHTTPError / SseError) carry the HTTP
   // status only in a numeric `.code`; since SDK 1.32 the message is
   // "Error POSTing to endpoint: <body>" with no "401" in it.
-  const code = (error as { code?: unknown }).code;
-  if (code === 401) return true;
+  if (record.code === 401 || record.status === 401) {
+    return true;
+  }
 
-  if (/\b401\b|unauthorized/i.test(message)) return true;
+  const message =
+    node instanceof Error
+      ? node.message
+      : typeof record.message === "string"
+        ? record.message
+        : "";
 
-  // The WWW-Authenticate header is not in the SDK error message, so a 403
-  // only counts when the OAuth error envelope (or header hint) is present.
-  if (/\b403\b/.test(message) || code === 403) {
-    const codes = INVALID_TOKEN_OAUTH_ERROR_CODES.join("|");
-    const oauthEnvelope = new RegExp(`"error"\\s*:\\s*"(?:${codes})"`);
-    if (oauthEnvelope.test(message)) return true;
-    // The SDK error message may serialize the response headers in any
-    // shape (raw `WWW-Authenticate: Bearer ...`, JSON-encoded headers
-    // object, etc.). Co-occurrence of both tokens is a sufficiently
-    // narrow heuristic for "this 403 came back with a Bearer challenge".
-    if (/WWW-Authenticate/i.test(message) && /\bBearer\b/.test(message)) {
+  // Evaluate structured codes before falling back to message heuristics so
+  // JSON-RPC / application errors (e.g. -32602 "Invalid record 401") never
+  // trigger an upstream OAuth refresh on this node.
+  if (record.code === 403 || record.status === 403) {
+    return hasOAuth403Challenge(message);
+  }
+  if (typeof record.code === "number" || typeof record.status === "number") {
+    return false;
+  }
+  if (record.name === "McpError") {
+    return false;
+  }
+
+  const hasHttpTransportPrefix =
+    /\bStreamable HTTP error\b|\bSSE error\b|\bError (?:POST|GET|DELETE)ing to endpoint\b/i.test(
+      message,
+    );
+
+  if (/^MCP error -\d+:/i.test(message) && !hasHttpTransportPrefix) {
+    return false;
+  }
+
+  const hasHttp401Text =
+    /\bHTTP(?:\/\d+(?:\.\d+)?)?\s*:?\s*401\b/i.test(message) ||
+    /\bstatus(?:\s+code)?\s*[:=]\s*401\b/i.test(message) ||
+    /\b401\s+Unauthorized\b/i.test(message) ||
+    /\bRequest was Unauthorized\b/i.test(message) ||
+    (hasHttpTransportPrefix && /\b401\b|\bunauthorized\b/i.test(message));
+
+  if (hasHttp401Text) {
+    return true;
+  }
+
+  const hasHttp403Text =
+    /\bHTTP(?:\/\d+(?:\.\d+)?)?\s*:?\s*403\b/i.test(message) ||
+    /\(HTTP\s*403\)/i.test(message) ||
+    /\bstatus(?:\s+code)?\s*[:=]\s*403\b/i.test(message) ||
+    (hasHttpTransportPrefix && /\b403\b/.test(message));
+
+  if (hasHttp403Text) {
+    return hasOAuth403Challenge(message);
+  }
+
+  return false;
+}
+
+export function isUpstreamUnauthorizedError(error: unknown): boolean {
+  if (!error) return false;
+
+  let current: unknown = error;
+  let depth = 0;
+  const seen = new Set<unknown>();
+
+  while (current != null && depth < MAX_AUTH_ERROR_CAUSE_DEPTH) {
+    if (seen.has(current)) {
+      break;
+    }
+    seen.add(current);
+
+    if (nodeIsUnauthorizedError(current)) {
       return true;
     }
+
+    if (typeof current === "object" && "cause" in current) {
+      current = (current as { cause?: unknown }).cause;
+      depth += 1;
+      continue;
+    }
+    break;
   }
 
   return false;

@@ -51,6 +51,16 @@ export interface RefreshResult {
 // it from production code.
 export const inFlightRefreshes = new Map<string, Promise<RefreshResult>>();
 
+export interface TryRefreshOptions {
+  /**
+   * The access_token that the caller's failed connection used.
+   * When provided, if oauth_sessions already holds a different access_token,
+   * another caller (or UI re-auth) already rotated it; return those tokens
+   * directly without issuing a duplicate refresh POST.
+   */
+  staleAccessToken?: string;
+}
+
 // Attempt to refresh upstream OAuth tokens for an MCP server. Returns a
 // status describing what happened. Persists new tokens on success.
 //
@@ -58,6 +68,7 @@ export const inFlightRefreshes = new Map<string, Promise<RefreshResult>>();
 // when there is no refresh_token or no client_id to use.
 export async function tryRefreshUpstreamTokens(
   serverParams: Pick<ServerParameters, "uuid" | "name" | "url">,
+  options?: TryRefreshOptions,
 ): Promise<RefreshResult> {
   const inFlight = inFlightRefreshes.get(serverParams.uuid);
   if (inFlight) {
@@ -68,7 +79,7 @@ export async function tryRefreshUpstreamTokens(
   }
   const promise = (async () => {
     try {
-      return await doRefresh(serverParams);
+      return await doRefresh(serverParams, options);
     } finally {
       inFlightRefreshes.delete(serverParams.uuid);
     }
@@ -79,6 +90,7 @@ export async function tryRefreshUpstreamTokens(
 
 async function doRefresh(
   serverParams: Pick<ServerParameters, "uuid" | "name" | "url">,
+  options?: TryRefreshOptions,
 ): Promise<RefreshResult> {
   if (!serverParams.url) {
     return { status: "no_session" };
@@ -93,6 +105,19 @@ async function doRefresh(
 
   const currentTokens = session.tokens as
     (OAuthTokens & { refresh_token?: string }) | null;
+  if (
+    options?.staleAccessToken &&
+    currentTokens?.access_token &&
+    currentTokens.access_token !== options.staleAccessToken
+  ) {
+    logger.info(
+      `[oauth] access_token already updated for ${serverParams.uuid} ` +
+        `(stale=${redactToken(options.staleAccessToken)} ` +
+        `current=${redactToken(currentTokens.access_token)}); reusing persisted tokens`,
+    );
+    return { status: "refreshed", tokens: currentTokens };
+  }
+
   if (!currentTokens?.refresh_token) {
     return { status: "no_refresh_token" };
   }

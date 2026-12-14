@@ -546,4 +546,106 @@ describe("isUpstreamUnauthorizedError", () => {
     errStr.code = "401";
     expect(isUpstreamUnauthorizedError(errStr)).toBe(false);
   });
+
+  it("recognises SDK transport errors carrying numeric code=401 even without 401 in message", () => {
+    const streamableErr = Object.assign(
+      new Error(
+        "Streamable HTTP error: Error POSTing to endpoint: Token expired",
+      ),
+      { code: 401 },
+    );
+    const sseErr = Object.assign(new Error("SSE error: invalid_token"), {
+      code: 401,
+    });
+    expect(isUpstreamUnauthorizedError(streamableErr)).toBe(true);
+    expect(isUpstreamUnauthorizedError(sseErr)).toBe(true);
+  });
+
+  it("recognises SDK transport errors carrying code=403 + OAuth invalid_token envelope", () => {
+    const err = Object.assign(
+      new Error(
+        'Streamable HTTP error: Error POSTing to endpoint: {"error":"invalid_token"}',
+      ),
+      { code: 403 },
+    );
+    expect(isUpstreamUnauthorizedError(err)).toBe(true);
+  });
+
+  it("does NOT classify bare code=403 without OAuth envelope as auth error", () => {
+    const err = Object.assign(
+      new Error("Streamable HTTP error: Error POSTing to endpoint: Forbidden"),
+      { code: 403 },
+    );
+    expect(isUpstreamUnauthorizedError(err)).toBe(false);
+  });
+
+  it("walks the .cause chain for wrapped 401 errors", () => {
+    const root = Object.assign(new Error("Token expired"), { status: 401 });
+    const wrapped = new Error("Tool execution failed", { cause: root });
+    expect(isUpstreamUnauthorizedError(wrapped)).toBe(true);
+  });
+
+  it("does NOT classify JSON-RPC application errors with 401 or unauthorized in message as auth errors", () => {
+    expect(
+      isUpstreamUnauthorizedError(
+        Object.assign(new Error("MCP error -32602: Invalid record 401"), {
+          code: -32602,
+        }),
+      ),
+    ).toBe(false);
+    expect(
+      isUpstreamUnauthorizedError({
+        name: "McpError",
+        code: -32602,
+        message: "Invalid record 401",
+      }),
+    ).toBe(false);
+    expect(
+      isUpstreamUnauthorizedError({
+        name: "McpError",
+        message: "unauthorized action 401",
+      }),
+    ).toBe(false);
+    expect(isUpstreamUnauthorizedError(new Error("Invalid record 401"))).toBe(
+      false,
+    );
+    expect(
+      isUpstreamUnauthorizedError(
+        new Error("MCP error -32602: Invalid record 401"),
+      ),
+    ).toBe(false);
+    expect(
+      isUpstreamUnauthorizedError(
+        Object.assign(
+          new Error("MCP error -32602: Invalid record unauthorized"),
+          { code: -32602 },
+        ),
+      ),
+    ).toBe(false);
+    expect(
+      isUpstreamUnauthorizedError(
+        new Error("User is unauthorized for record 401"),
+      ),
+    ).toBe(false);
+  });
+
+  it("still detects 401 in .cause even when outer wrapper carries JSON-RPC code -32603", () => {
+    const causeWithCode = Object.assign(new Error("Token expired"), {
+      code: 401,
+    });
+    const wrapperWithCode = Object.assign(
+      new Error("MCP error -32603: Internal error"),
+      { code: -32603, cause: causeWithCode },
+    );
+    expect(isUpstreamUnauthorizedError(wrapperWithCode)).toBe(true);
+
+    const causeWithStatus = Object.assign(new Error("Unauthorized"), {
+      status: 401,
+    });
+    const wrapperWithStatus = Object.assign(
+      new Error("MCP error -32603: Internal error"),
+      { code: -32603, cause: causeWithStatus },
+    );
+    expect(isUpstreamUnauthorizedError(wrapperWithStatus)).toBe(true);
+  });
 });

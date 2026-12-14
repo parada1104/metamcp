@@ -11,6 +11,7 @@ import logger from "@/utils/logger";
 import { configService } from "../../../lib/config.service";
 import { ConnectedClient } from "../../../lib/metamcp";
 import { getMcpServers } from "../../../lib/metamcp/fetch-metamcp";
+import { requestWithSessionRecovery } from "../../../lib/metamcp/list-handler-recovery";
 import { mcpServerPool } from "../../../lib/metamcp/mcp-server-pool";
 import { createAuditCallToolMiddleware } from "../../../lib/metamcp/metamcp-middleware/audit-requests.functional";
 import {
@@ -70,14 +71,25 @@ export const createOriginalListToolsHandler = (
             maxTotalTimeout,
           };
 
-          const result = await session.client.request(
-            {
-              method: "tools/list",
-              params: { _meta: request.params?._meta },
-            },
-            ListToolsResultSchema,
-            mcpRequestOptions,
-          );
+          const result = await requestWithSessionRecovery({
+            pool: mcpServerPool,
+            sessionId: context.sessionId,
+            serverUuid: mcpServerUuid,
+            params,
+            namespaceUuid: context.namespaceUuid,
+            operation: "tools/list",
+            serverName,
+            session,
+            attempt: (active) =>
+              active.client.request(
+                {
+                  method: "tools/list",
+                  params: { _meta: request.params?._meta },
+                },
+                ListToolsResultSchema,
+                mcpRequestOptions,
+              ),
+          });
 
           const toolsWithSource =
             result.tools?.map((tool) => {
@@ -119,7 +131,9 @@ export const createOriginalCallToolHandler = (): CallToolHandler => {
 
     // Get server parameters and find the right session for this tool
     const serverParams = await getMcpServers(context.namespaceUuid);
-    let targetSession = null;
+    let targetSession: ConnectedClient | null = null;
+    let targetServerUuid: string | null = null;
+    let targetServerName = "";
 
     for (const [mcpServerUuid, params] of Object.entries(serverParams)) {
       const session = await mcpServerPool.getSession(
@@ -139,15 +153,20 @@ export const createOriginalCallToolHandler = (): CallToolHandler => {
 
       if (sanitizeName(serverName) === serverPrefix) {
         targetSession = session;
+        targetServerUuid = mcpServerUuid;
+        targetServerName = serverName;
         toolToClient[name] = session;
         toolToServerUuid[name] = mcpServerUuid;
         break;
       }
     }
 
-    if (!targetSession) {
+    if (!targetSession || !targetServerUuid) {
       throw new Error(`Unknown tool: ${name}`);
     }
+
+    const resolvedServerUuid = targetServerUuid;
+    let activeSession = targetSession;
 
     try {
       // Get configurable timeout values to bypass MCP SDK default enforcement
@@ -163,27 +182,49 @@ export const createOriginalCallToolHandler = (): CallToolHandler => {
       };
 
       // Use the correct schema for tool calls with timeout options
-      const result = await targetSession.client.request(
-        {
-          method: "tools/call",
-          params: {
-            name: originalToolName,
-            arguments: args || {},
-            _meta: {
-              progressToken: request.params._meta?.progressToken,
-            },
-          },
+      const result = await requestWithSessionRecovery({
+        pool: mcpServerPool,
+        sessionId: context.sessionId,
+        serverUuid: resolvedServerUuid,
+        resolveParams: async () => {
+          const latestServers = await getMcpServers(context.namespaceUuid);
+          return latestServers[resolvedServerUuid];
         },
-        CompatibilityCallToolResultSchema,
-        mcpRequestOptions,
-      );
+        namespaceUuid: context.namespaceUuid,
+        operation: `tools/call (${name})`,
+        serverName:
+          activeSession.client.getServerVersion()?.name ||
+          targetServerName ||
+          serverPrefix,
+        session: activeSession,
+        retryOnEvictionDisconnect: false,
+        attempt: (active) =>
+          active.client.request(
+            {
+              method: "tools/call",
+              params: {
+                name: originalToolName,
+                arguments: args || {},
+                _meta: {
+                  progressToken: request.params._meta?.progressToken,
+                },
+              },
+            },
+            CompatibilityCallToolResultSchema,
+            mcpRequestOptions,
+          ),
+        onFreshSession: (fresh) => {
+          activeSession = fresh;
+          toolToClient[name] = fresh;
+        },
+      });
 
       // Cast the result to CallToolResult type
       return result as CallToolResult;
     } catch (error) {
       logger.error(
         `Error calling tool "${name}" through ${
-          targetSession.client.getServerVersion()?.name || "unknown"
+          activeSession.client.getServerVersion()?.name || "unknown"
         }:`,
         error,
       );
