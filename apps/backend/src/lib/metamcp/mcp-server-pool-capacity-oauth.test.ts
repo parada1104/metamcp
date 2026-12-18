@@ -323,6 +323,133 @@ describe("McpServerPool physical connection counting & OAuth eviction recovery",
       headers: { "X-User-Token": "user-2" },
     });
     expect(c2).toBeUndefined();
+    expect(mockConnectMetaMcpClient).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    { maxTotal: 1, maxPerServer: 1 },
+    { maxTotal: 10, maxPerServer: 1 },
+  ])(
+    "refuses cross-session reuse and returns undefined at per-server cap for forward_headers (maxTotal=$maxTotal, maxPerServer=$maxPerServer)",
+    async ({ maxTotal, maxPerServer }) => {
+      pool = new PoolConstructor(1, maxTotal, maxPerServer);
+
+      const fwdServer = makeServerParams("srv-fwd-cap", "forward-server-cap", {
+        forward_headers: { "X-User-Token": "X-User-Token" },
+      });
+
+      const c1 = await pool.getSession("s1", fwdServer.uuid, {
+        ...fwdServer,
+        headers: { "X-User-Token": "user-a" },
+      });
+      expect(c1).toBeDefined();
+
+      const c2 = await pool.getSession("s2", fwdServer.uuid, {
+        ...fwdServer,
+        headers: { "X-User-Token": "user-b" },
+      });
+      expect(c2).toBeUndefined();
+      expect(c2).not.toBe(c1);
+      expect(mockConnectMetaMcpClient).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it("reserves global capacity synchronously before await so two concurrent getSession() calls cannot exceed maxTotalConnections=1", async () => {
+    pool = new PoolConstructor(1, 1, 5);
+
+    const srvA = makeServerParams("srv-race-a", "race-a");
+    const srvB = makeServerParams("srv-race-b", "race-b");
+
+    let resolveFirst!: (client: ConnectedClient) => void;
+    const firstClient = makeConnectedClient("race-a#1");
+    mockConnectMetaMcpClient.mockImplementationOnce(
+      () =>
+        new Promise<ConnectedClient>((resolve) => {
+          resolveFirst = resolve;
+        }),
+    );
+
+    const p1 = pool.getSession("s1", srvA.uuid, srvA);
+    const p2 = pool.getSession("s2", srvB.uuid, srvB);
+
+    const r2 = await p2;
+    expect(r2).toBeUndefined();
+    expect(mockConnectMetaMcpClient).toHaveBeenCalledTimes(1);
+
+    resolveFirst(firstClient);
+    const r1 = await p1;
+    expect(r1).toBe(firstClient);
+
+    const status = pool.getPoolStatus();
+    expect(status.active).toBe(1);
+    expect(status.idle).toBe(0);
+    expect(mockConnectMetaMcpClient).toHaveBeenCalledTimes(1);
+  });
+
+  it("reserves per-server capacity synchronously before await for concurrent forward_headers getSession() calls at maxConnectionsPerServer=1", async () => {
+    pool = new PoolConstructor(1, 10, 1);
+
+    const fwdServer = makeServerParams("srv-fwd-race", "forward-race", {
+      forward_headers: { "X-User-Token": "X-User-Token" },
+    });
+
+    let resolveFirst!: (client: ConnectedClient) => void;
+    const firstClient = makeConnectedClient("fwd-race#1");
+    mockConnectMetaMcpClient.mockImplementationOnce(
+      () =>
+        new Promise<ConnectedClient>((resolve) => {
+          resolveFirst = resolve;
+        }),
+    );
+
+    const p1 = pool.getSession("s1", fwdServer.uuid, {
+      ...fwdServer,
+      headers: { "X-User-Token": "user-1" },
+    });
+    const p2 = pool.getSession("s2", fwdServer.uuid, {
+      ...fwdServer,
+      headers: { "X-User-Token": "user-2" },
+    });
+
+    const r2 = await p2;
+    expect(r2).toBeUndefined();
+    expect(mockConnectMetaMcpClient).toHaveBeenCalledTimes(1);
+
+    resolveFirst(firstClient);
+    const r1 = await p1;
+    expect(r1).toBe(firstClient);
+    expect(pool.getPoolStatus().active).toBe(1);
+    expect(mockConnectMetaMcpClient).toHaveBeenCalledTimes(1);
+  });
+
+  it("releases reserved capacity when a suspended connect fails so a subsequent getSession() succeeds", async () => {
+    pool = new PoolConstructor(1, 1, 1);
+
+    const srv = makeServerParams("srv-fail-then-ok", "fail-then-ok");
+
+    let rejectFirst!: (error: Error) => void;
+    const recoveryClient = makeConnectedClient("recovery#1");
+    mockConnectMetaMcpClient
+      .mockImplementationOnce(
+        () =>
+          new Promise<ConnectedClient>((_resolve, reject) => {
+            rejectFirst = reject;
+          }),
+      )
+      .mockResolvedValueOnce(recoveryClient);
+
+    const p1 = pool.getSession("s1", srv.uuid, srv);
+    // While p1 is suspended, capacity is reserved so concurrent s2 is rejected
+    const blocked = await pool.getSession("s2", srv.uuid, srv);
+    expect(blocked).toBeUndefined();
+
+    rejectFirst(new Error("connect failed"));
+    await expect(p1).rejects.toThrow("connect failed");
+
+    // Reservation must be released so a subsequent getSession() succeeds cleanly
+    const recovered = await pool.getSession("s3", srv.uuid, srv);
+    expect(recovered).toBe(recoveryClient);
+    expect(pool.getPoolStatus().active).toBe(1);
   });
 
   it("discards a connection built with a superseded OAuth token if refresh completed mid-connect", async () => {
