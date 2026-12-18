@@ -126,29 +126,30 @@ export class McpServerPool {
   }
 
   /**
-   * Count all connections (idle + active + pending) for a specific server UUID
+   * Count unique physical connections (idle + active + pending) for a specific server UUID.
+   * Multiple active sessions may alias the same ConnectedClient when reusing at cap;
+   * deduplicate by client reference so logical session slots never inflate the count.
    */
   private countConnectionsForServer(serverUuid: string): number {
-    let count = 0;
+    const uniqueClients = new Set<ConnectedClient>();
 
     // Count idle session
-    if (this.idleSessions[serverUuid]) {
-      count += 1;
+    const idleClient = this.idleSessions[serverUuid];
+    if (idleClient) {
+      uniqueClients.add(idleClient);
     }
 
-    // Count active sessions across all sessionIds
+    // Count unique active clients across all sessionIds
     for (const sessionServers of Object.values(this.activeSessions)) {
-      if (sessionServers[serverUuid]) {
-        count += 1;
+      const client = sessionServers[serverUuid];
+      if (client) {
+        uniqueClients.add(client);
       }
     }
 
-    // Count pending idle creation
-    if (this.creatingIdleSessions.has(serverUuid)) {
-      count += 1;
-    }
-
-    return count;
+    return (
+      uniqueClients.size + (this.creatingIdleSessions.has(serverUuid) ? 1 : 0)
+    );
   }
 
   /**
@@ -177,7 +178,8 @@ export class McpServerPool {
     for (const [sessionId, sessionServers] of Object.entries(
       this.activeSessions,
     )) {
-      if (sessionServers[serverUuid]) {
+      const candidate = sessionServers[serverUuid];
+      if (candidate && !candidate.evictedForOAuthRefresh) {
         const timestamp = this.sessionTimestamps[sessionId] || Infinity;
         if (timestamp < oldestTimestamp) {
           oldestTimestamp = timestamp;
@@ -190,6 +192,73 @@ export class McpServerPool {
       return this.activeSessions[oldestSessionId]?.[serverUuid];
     }
     return undefined;
+  }
+
+  /**
+   * When the global physical connection cap is reached during an active
+   * getSession() call, evict one unused pre-warmed idle connection belonging
+   * to another server (not referenced by any active session) to free a slot.
+   * Prefers evicting an idle standby for a server that already has active
+   * connections so a server with zero connections isn't starved by warm spares.
+   */
+  private async evictIdleConnectionForCapacity(
+    excludeServerUuid: string,
+  ): Promise<boolean> {
+    const isClientReferencedByActive = (
+      serverUuid: string,
+      client: ConnectedClient,
+    ): boolean =>
+      Object.values(this.activeSessions).some(
+        (servers) => servers[serverUuid] === client,
+      );
+
+    const serverHasActiveConnection = (serverUuid: string): boolean =>
+      Object.values(this.activeSessions).some((servers) =>
+        Boolean(servers[serverUuid]),
+      );
+
+    let preferredCandidate: [string, ConnectedClient] | undefined;
+    let fallbackCandidate: [string, ConnectedClient] | undefined;
+
+    for (const [candidateUuid, idleClient] of Object.entries(
+      this.idleSessions,
+    )) {
+      if (candidateUuid === excludeServerUuid) continue;
+      if (isClientReferencedByActive(candidateUuid, idleClient)) continue;
+
+      if (serverHasActiveConnection(candidateUuid)) {
+        preferredCandidate = [candidateUuid, idleClient];
+        break;
+      }
+      if (!fallbackCandidate) {
+        fallbackCandidate = [candidateUuid, idleClient];
+      }
+    }
+
+    const victim = preferredCandidate ?? fallbackCandidate;
+    if (!victim) {
+      return false;
+    }
+
+    const [victimUuid, victimClient] = victim;
+    // Detach synchronously before awaiting cleanup so concurrent callers see
+    // the freed capacity and cannot convert this doomed idle client.
+    delete this.idleSessions[victimUuid];
+
+    logger.warn(
+      `Global connection cap reached (${this.maxTotalConnections}); evicting unused idle connection for server ${victimUuid} to make room for ${excludeServerUuid}`,
+    );
+
+    try {
+      await victimClient.cleanup();
+    } catch (error) {
+      logger.error(
+        `Error cleaning up evicted idle connection for server ${victimUuid}:`,
+        error,
+      );
+    }
+
+    return true;
   }
 
   /**
@@ -272,22 +341,104 @@ export class McpServerPool {
       }
     }
 
-    const newClient = await this.createNewConnection(
-      effectiveParams,
+    // If the global physical connection cap is reached, prefer reusing an
+    // existing active connection for this server (when no per-client headers
+    // are forwarded), or evict one unused idle standby from another server so
+    // an active request (e.g. post-OAuth-eviction recovery) is never starved.
+    if (!this.canCreateConnection()) {
+      if (!serverRequiresForwardedHeaders(effectiveParams)) {
+        const reusable = this.findOldestActiveConnectionForServer(serverUuid);
+        if (reusable) {
+          logger.info(
+            `Reusing existing connection for server ${serverUuid} (global connection cap ${this.maxTotalConnections} reached)`,
+          );
+          this.activeSessions[sessionId][serverUuid] = reusable;
+          this.sessionToServers[sessionId].add(serverUuid);
+          return reusable;
+        }
+      }
+
+      await this.evictIdleConnectionForCapacity(serverUuid);
+
+      // Re-check after awaiting eviction: session could have been populated or
+      // cleaned up concurrently.
+      if (!this.activeSessions[sessionId]) {
+        return undefined;
+      }
+      if (this.activeSessions[sessionId][serverUuid]) {
+        return this.activeSessions[sessionId][serverUuid];
+      }
+    }
+
+    let connectParams = effectiveParams;
+    let connectOptions = options;
+    let newClient = await this.createNewConnection(
+      connectParams,
       namespaceUuid,
-      options,
+      connectOptions,
     );
     if (!newClient) {
+      return undefined;
+    }
+
+    // If a concurrent OAuth refresh rotated tokens while createNewConnection()
+    // was awaiting, discard the connection opened with the superseded token
+    // and reconnect once with the freshly-rotated tokens.
+    const postConnectRefresh = this.latestRefreshedOAuthTokens[serverUuid];
+    if (
+      postConnectRefresh &&
+      newClient.oauthAccessToken &&
+      newClient.oauthAccessToken !== postConnectRefresh.tokens.access_token &&
+      postConnectRefresh.supersededAccessTokens.has(newClient.oauthAccessToken)
+    ) {
+      newClient.cleanup().catch((error) => {
+        logger.error(
+          `Error cleaning up superseded-token connection for server ${connectParams.uuid}:`,
+          error,
+        );
+      });
+      connectParams = {
+        ...connectParams,
+        oauth_tokens: postConnectRefresh.tokens,
+      };
+      connectOptions = { ...connectOptions, skipRefreshOn401: true };
+      this.serverParamsCache[serverUuid] = connectParams;
+      newClient = await this.createNewConnection(
+        connectParams,
+        namespaceUuid,
+        connectOptions,
+      );
+      if (!newClient) {
+        return undefined;
+      }
+    }
+
+    // Re-check after the async gap: the session may have been cleaned up while
+    // we were awaiting createNewConnection(). Avoid throwing or leaking it.
+    if (!this.activeSessions[sessionId]) {
+      if (
+        !serverRequiresForwardedHeaders(connectParams) &&
+        !this.idleSessions[serverUuid]
+      ) {
+        this.idleSessions[serverUuid] = newClient;
+      } else {
+        newClient.cleanup().catch((error) => {
+          logger.error(
+            `Error cleaning up orphaned connection for closed session ${sessionId} / server ${connectParams.uuid}:`,
+            error,
+          );
+        });
+      }
       return undefined;
     }
 
     // Re-check after the async gap: a concurrent getSession() call for the same
     // (sessionId, serverUuid) pair may have stored a connection while we were awaiting
     // createNewConnection(). If so, discard ours to avoid leaking the spawned process.
-    if (this.activeSessions[sessionId]?.[serverUuid]) {
+    if (this.activeSessions[sessionId][serverUuid]) {
       newClient.cleanup().catch((error) => {
         logger.error(
-          `Error cleaning up duplicate connection for server ${effectiveParams.uuid}:`,
+          `Error cleaning up duplicate connection for server ${connectParams.uuid}:`,
           error,
         );
       });
@@ -304,8 +455,8 @@ export class McpServerPool {
     // Only pre-warm idle pool for servers that don't require forwarded headers.
     // Idle sessions are created without per-client headers, so they can't be
     // reused when per-client header forwarding is configured.
-    if (!serverRequiresForwardedHeaders(effectiveParams)) {
-      this.createIdleSessionAsync(serverUuid, effectiveParams, namespaceUuid);
+    if (!serverRequiresForwardedHeaders(connectParams)) {
+      this.createIdleSessionAsync(serverUuid, connectParams, namespaceUuid);
     }
 
     return newClient;
@@ -318,9 +469,10 @@ export class McpServerPool {
     params: ServerParameters,
     namespaceUuid?: string,
     options?: ConnectMetaMcpClientOptions,
+    alreadyReservedPendingSlot: boolean = false,
   ): Promise<ConnectedClient | undefined> {
     // Check connection limit before attempting to create
-    if (!this.canCreateConnection()) {
+    if (!this.canCreateConnection(alreadyReservedPendingSlot ? 1 : 0)) {
       logger.warn(
         `Skipping connection for server ${params.name} (${params.uuid}) - connection limit reached`,
       );
@@ -405,8 +557,11 @@ export class McpServerPool {
       return;
     }
 
-    // Don't create if at per-server cap
-    if (!this.canCreateConnectionForServer(serverUuid)) {
+    // Don't create if at per-server cap or global cap
+    if (
+      !this.canCreateConnectionForServer(serverUuid) ||
+      !this.canCreateConnection()
+    ) {
       return;
     }
 
@@ -414,7 +569,12 @@ export class McpServerPool {
     const generation = this.idleSessionGenerations[serverUuid] ?? 0;
 
     try {
-      const newClient = await this.createNewConnection(params, namespaceUuid);
+      const newClient = await this.createNewConnection(
+        params,
+        namespaceUuid,
+        undefined,
+        true,
+      );
       if (newClient) {
         const currentGeneration = this.idleSessionGenerations[serverUuid] ?? 0;
         if (
@@ -467,8 +627,11 @@ export class McpServerPool {
       return;
     }
 
-    // Check per-server cap before spawning a background idle
-    if (!this.canCreateConnectionForServer(serverUuid)) {
+    // Check per-server and global cap before spawning a background idle
+    if (
+      !this.canCreateConnectionForServer(serverUuid) ||
+      !this.canCreateConnection()
+    ) {
       return;
     }
 
@@ -477,7 +640,7 @@ export class McpServerPool {
     const generation = this.idleSessionGenerations[serverUuid] ?? 0;
 
     // Create the session in the background (fire and forget)
-    this.createNewConnection(params, namespaceUuid)
+    this.createNewConnection(params, namespaceUuid, undefined, true)
       .then((newClient) => {
         const currentGeneration = this.idleSessionGenerations[serverUuid] ?? 0;
         if (
@@ -680,11 +843,13 @@ export class McpServerPool {
    */
   getPoolStatus(): McpServerPoolStatus {
     const idle = Object.keys(this.idleSessions).length;
-    const active = Object.keys(this.activeSessions).reduce(
-      (total, sessionId) =>
-        total + Object.keys(this.activeSessions[sessionId]).length,
-      0,
-    );
+    const uniqueActiveClients = new Set<ConnectedClient>();
+    for (const sessionServers of Object.values(this.activeSessions)) {
+      for (const client of Object.values(sessionServers)) {
+        uniqueActiveClients.add(client);
+      }
+    }
+    const active = uniqueActiveClients.size;
 
     // Calculate per-server breakdown
     const perServerCounts: Record<string, number> = {};
@@ -703,24 +868,33 @@ export class McpServerPool {
   }
 
   /**
-   * Get total connection count (idle + active + pending)
+   * Get total unique physical connection count (idle + active + pending).
+   * Deduplicates ConnectedClient references shared across active sessions so
+   * session aliasing at per-server cap cannot falsely exhaust maxTotalConnections.
    */
   private getTotalConnectionCount(): number {
-    const idle = Object.keys(this.idleSessions).length;
-    const active = Object.keys(this.activeSessions).reduce(
-      (total, sessionId) =>
-        total + Object.keys(this.activeSessions[sessionId]).length,
-      0,
-    );
-    const pending = this.creatingIdleSessions.size;
-    return idle + active + pending;
+    const uniqueClients = new Set<ConnectedClient>();
+
+    for (const client of Object.values(this.idleSessions)) {
+      uniqueClients.add(client);
+    }
+
+    for (const sessionServers of Object.values(this.activeSessions)) {
+      for (const client of Object.values(sessionServers)) {
+        uniqueClients.add(client);
+      }
+    }
+
+    return uniqueClients.size + this.creatingIdleSessions.size;
   }
 
   /**
-   * Check if we can create a new connection (respects maxTotalConnections limit)
+   * Check if we can create a new connection (respects maxTotalConnections limit).
+   * `reservedSlots` subtracts slots already accounted for by the caller (e.g., an
+   * in-flight entry in `creatingIdleSessions`).
    */
-  private canCreateConnection(): boolean {
-    const total = this.getTotalConnectionCount();
+  private canCreateConnection(reservedSlots: number = 0): boolean {
+    const total = Math.max(0, this.getTotalConnectionCount() - reservedSlots);
     if (total >= this.maxTotalConnections) {
       logger.warn(
         `Connection limit reached: ${total}/${this.maxTotalConnections}. Refusing to create new connection.`,
@@ -1201,48 +1375,47 @@ export class McpServerPool {
    */
   private async cleanupServerSessions(serverUuid: string): Promise<void> {
     // Bump generation and release the guard FIRST — before any await — so that
-    // an in-flight idle creation that resolves during the cleanup loop below
-    // (e.g. while we await an active-session cleanup) sees a stale generation
-    // and discards its result instead of storing it into the now-empty slot.
+    // an in-flight idle creation that resolves during the cleanup below
+    // sees a stale generation and discards its result instead of storing it
+    // into the now-empty slot.
     this.idleSessionGenerations[serverUuid] =
       (this.idleSessionGenerations[serverUuid] ?? 0) + 1;
     this.creatingIdleSessions.delete(serverUuid);
 
-    // Clean up idle session
+    // Detach every idle and active slot synchronously and deduplicate shared
+    // ConnectedClient instances so each crashed client is cleaned up once.
+    const doomedClients = new Set<ConnectedClient>();
+
     const idleSession = this.idleSessions[serverUuid];
     if (idleSession) {
-      try {
-        await idleSession.cleanup();
-        logger.info(`Cleaned up idle session for crashed server ${serverUuid}`);
-      } catch (error) {
-        logger.error(
-          `Error cleaning up idle session for crashed server ${serverUuid}:`,
-          error,
-        );
-      }
+      doomedClients.add(idleSession);
       delete this.idleSessions[serverUuid];
     }
 
-    // Clean up active sessions that use this server
     for (const [sessionId, sessionServers] of Object.entries(
       this.activeSessions,
     )) {
-      if (sessionServers[serverUuid]) {
-        try {
-          await sessionServers[serverUuid].cleanup();
-          logger.info(
-            `Cleaned up active session ${sessionId} for crashed server ${serverUuid}`,
-          );
-        } catch (error) {
-          logger.error(
-            `Error cleaning up active session ${sessionId} for crashed server ${serverUuid}:`,
-            error,
-          );
-        }
+      const activeClient = sessionServers[serverUuid];
+      if (activeClient) {
+        doomedClients.add(activeClient);
         delete sessionServers[serverUuid];
         this.sessionToServers[sessionId]?.delete(serverUuid);
       }
     }
+
+    await Promise.allSettled(
+      Array.from(doomedClients).map(async (client) => {
+        try {
+          await client.cleanup();
+          logger.info(`Cleaned up session for crashed server ${serverUuid}`);
+        } catch (error) {
+          logger.error(
+            `Error cleaning up session for crashed server ${serverUuid}:`,
+            error,
+          );
+        }
+      }),
+    );
   }
 
   /**
@@ -1331,9 +1504,6 @@ export class McpServerPool {
    */
   private async checkIdleSessionHealth(): Promise<void> {
     const serverUuids = Object.keys(this.idleSessions);
-    if (serverUuids.length === 0) {
-      return;
-    }
 
     for (const serverUuid of serverUuids) {
       const client = this.idleSessions[serverUuid];
@@ -1389,6 +1559,7 @@ export class McpServerPool {
     // If they were reset (e.g., on startup), we should try to recreate them.
     for (const [serverUuid, params] of Object.entries(this.serverParamsCache)) {
       if (
+        !serverRequiresForwardedHeaders(params) &&
         !this.idleSessions[serverUuid] &&
         !this.creatingIdleSessions.has(serverUuid)
       ) {

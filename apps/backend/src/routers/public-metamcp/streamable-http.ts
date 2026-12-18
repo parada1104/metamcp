@@ -25,6 +25,20 @@ const sessionManager =
     "StreamableHTTP",
   );
 
+const DEFAULT_MAX_STREAMABLE_HTTP_SESSIONS = 100;
+
+function getMaxStreamableHttpSessions(): number {
+  const raw = process.env.MAX_STREAMABLE_HTTP_SESSIONS;
+  if (raw === undefined || raw.trim() === "") {
+    return DEFAULT_MAX_STREAMABLE_HTTP_SESSIONS;
+  }
+  const parsed = parseInt(raw, 10);
+  if (!Number.isFinite(parsed) || parsed < 0) {
+    return DEFAULT_MAX_STREAMABLE_HTTP_SESSIONS;
+  }
+  return parsed;
+}
+
 function getRequestContext(
   req: ApiKeyAuthenticatedRequest,
 ): Pick<MetaMCPHandlerContext, "endpointName" | "auth"> {
@@ -72,46 +86,57 @@ const cleanupSession = async (
 ) => {
   logger.info(`Cleaning up StreamableHTTP session ${sessionId}`);
 
-  try {
-    // Use provided transport or get from session manager
-    const sessionTransport = transport || sessionManager.getSession(sessionId);
+  // Use provided transport or get from session manager, and detach immediately
+  // so repeated/concurrent cleanups do not double-close.
+  const sessionTransport = transport || sessionManager.getSession(sessionId);
+  sessionManager.removeSession(sessionId);
 
-    if (sessionTransport) {
+  let cleanupError: unknown;
+
+  if (sessionTransport) {
+    try {
       logger.info(`Closing transport for session ${sessionId}`);
       await sessionTransport.close();
       logger.info(`Transport cleaned up for session ${sessionId}`);
-    } else {
-      logger.info(`No transport found for session ${sessionId}`);
+    } catch (error) {
+      cleanupError = error;
+      logger.error(`Error closing transport for session ${sessionId}:`, error);
     }
-
-    // Remove from session manager
-    sessionManager.removeSession(sessionId);
-
-    // Clean up MetaMCP server pool session
-    await metaMcpServerPool.cleanupSession(sessionId);
-
-    logger.info(`Session ${sessionId} cleanup completed successfully`);
-  } catch (error) {
-    logger.error(`Error during cleanup of session ${sessionId}:`, error);
-    // Even if cleanup fails, remove the session from manager to prevent memory leaks
-    sessionManager.removeSession(sessionId);
-    logger.info(`Removed orphaned session ${sessionId} due to cleanup error`);
-    throw error;
+  } else {
+    logger.info(`No transport found for session ${sessionId}`);
   }
+
+  // Always clean up MetaMCP server pool session (and its MCP server pool slots),
+  // even if transport.close() failed.
+  try {
+    await metaMcpServerPool.cleanupSession(sessionId);
+  } catch (error) {
+    cleanupError = cleanupError ?? error;
+    logger.error(`Error cleaning up MetaMCP pool session ${sessionId}:`, error);
+  }
+
+  if (cleanupError) {
+    throw cleanupError;
+  }
+
+  logger.info(`Session ${sessionId} cleanup completed successfully`);
 };
 
 // Health check endpoint to monitor sessions
 streamableHttpRouter.get("/health/sessions", (req, res) => {
   const sessionIds = sessionManager.getSessionIds();
   const poolStatus = metaMcpServerPool.getPoolStatus();
+  const mcpServerPoolStatus = metaMcpServerPool.getMcpServerPoolStatus();
 
   res.json({
     timestamp: new Date().toISOString(),
     streamableHttpSessions: {
       count: sessionIds.length,
+      maxSessions: getMaxStreamableHttpSessions(),
       sessionIds: sessionIds,
     },
     metaMcpPoolStatus: poolStatus,
+    mcpServerPoolStatus,
     totalActiveSessions: sessionIds.length + poolStatus.active,
   });
 });
@@ -131,8 +156,9 @@ streamableHttpRouter.get(
     // );
 
     try {
-      logger.info(`Looking up existing session: ${sessionId}`);
-      logger.info(`Available sessions:`, sessionManager.getSessionIds());
+      logger.info(
+        `Looking up existing session: ${sessionId} (active sessions: ${sessionManager.getSessionCount()})`,
+      );
 
       const transport = sessionManager.getSession(sessionId);
       if (!transport) {
@@ -140,6 +166,8 @@ streamableHttpRouter.get(
         res.status(404).end("Session not found");
         return;
       } else {
+        sessionManager.touchSession(sessionId);
+        metaMcpServerPool.touchSession(sessionId);
         logger.info(`Found session ${sessionId}, handling request`);
         normalizeStreamableHttpAcceptHeader(req);
         await transport.handleRequest(req, res);
@@ -175,13 +203,15 @@ streamableHttpRouter.post(
     });
 
     if (!sessionId) {
+      // Generate session ID upfront so errors/uninitialized requests can be cleaned up cleanly
+      const newSessionId = randomUUID();
+      let transport: StreamableHTTPServerTransport | undefined;
+      let sessionInitialized = false;
+
       try {
         logger.info(
           `New public endpoint StreamableHttp connection request for ${endpointName} -> namespace ${namespaceUuid}`,
         );
-
-        // Generate session ID upfront
-        const newSessionId = randomUUID();
         logger.info(
           `Generated new session ID: ${newSessionId} for endpoint: ${endpointName}`,
         );
@@ -211,40 +241,55 @@ streamableHttpRouter.post(
           `Using MetaMCP server instance for public endpoint session ${newSessionId} (endpoint: ${endpointName})`,
         );
 
-        // Create transport with the predetermined session ID
-        const transport = new StreamableHTTPServerTransport({
+        const maxSessions = getMaxStreamableHttpSessions();
+
+        // Create transport with the predetermined session ID.
+        // Only register in sessionManager once MCP initialize succeeds so
+        // malformed/non-initialize POSTs never leak orphaned sessions.
+        transport = new StreamableHTTPServerTransport({
           enableJsonResponse: true,
           sessionIdGenerator: () => newSessionId,
-          onsessioninitialized: async (sessionId) => {
+          onsessioninitialized: async (initializedSessionId) => {
             try {
-              logger.info(`Session initialized for sessionId: ${sessionId}`);
+              sessionInitialized = true;
+              if (transport) {
+                sessionManager.addSession(initializedSessionId, transport);
+              }
+              logger.info(
+                `Session initialized for sessionId: ${initializedSessionId} (endpoint ${endpointName} -> namespace ${namespaceUuid})`,
+              );
+              logger.info(
+                `Total active sessions: ${sessionManager.getSessionCount()}`,
+              );
+
+              if (maxSessions > 0) {
+                void sessionManager
+                  .evictOverflowSessions(
+                    maxSessions,
+                    async (evictedId, evictedTransport) => {
+                      await cleanupSession(evictedId, evictedTransport);
+                    },
+                    initializedSessionId,
+                  )
+                  .catch((evictError) => {
+                    logger.error(
+                      "Error evicting overflow StreamableHTTP sessions:",
+                      evictError,
+                    );
+                  });
+              }
             } catch (error) {
               logger.error(
-                `Error initializing public endpoint session ${sessionId}:`,
+                `Error initializing public endpoint session ${initializedSessionId}:`,
                 error,
               );
             }
           },
         });
 
-        // Note: Cleanup is handled explicitly via DELETE requests
-        // StreamableHTTP is designed to persist across multiple requests
+        // Note: Cleanup is handled via DELETE requests, SESSION_LIFETIME expiry,
+        // or LRU eviction when MAX_STREAMABLE_HTTP_SESSIONS is exceeded.
         logger.info("Created public endpoint StreamableHttp transport");
-        logger.info(
-          `Session ${newSessionId} will be cleaned up when DELETE request is received`,
-        );
-
-        // Store transport reference
-        sessionManager.addSession(newSessionId, transport);
-
-        logger.info(
-          `Public Endpoint Client <-> Proxy sessionId: ${newSessionId} for endpoint ${endpointName} -> namespace ${namespaceUuid}`,
-        );
-        logger.info(`Stored transport for sessionId: ${newSessionId}`);
-        logger.info(`Current stored sessions:`, sessionManager.getSessionIds());
-        logger.info(
-          `Total active sessions: ${sessionManager.getSessionCount()}`,
-        );
 
         // Connect the server to the transport before handling the request
         await mcpServerInstance.server.connect(transport);
@@ -253,34 +298,45 @@ streamableHttpRouter.post(
         normalizeStreamableHttpAcceptHeader(req);
         res.type("application/json");
         await transport.handleRequest(req, res);
+
+        if (!sessionInitialized) {
+          logger.info(
+            `StreamableHTTP POST without sessionId did not initialize session ${newSessionId}; cleaning up temporary instance`,
+          );
+          await cleanupSession(newSessionId, transport);
+        }
       } catch (error) {
         logger.error("Error in public endpoint /mcp POST route:", error);
+
+        await cleanupSession(newSessionId, transport).catch((cleanupError) => {
+          logger.error(
+            `Error cleaning up failed StreamableHTTP session ${newSessionId}:`,
+            cleanupError,
+          );
+        });
 
         // Provide more detailed error information
         const errorMessage =
           error instanceof Error ? error.message : "Unknown error";
-        res.status(500).json({
-          error: "Internal server error",
-          message: errorMessage,
-          endpoint: endpointName,
-          timestamp: new Date().toISOString(),
-        });
+        if (!res.headersSent) {
+          res.status(500).json({
+            error: "Internal server error",
+            message: errorMessage,
+            endpoint: endpointName,
+            timestamp: new Date().toISOString(),
+          });
+        }
       }
     } else {
-      // logger.info(
-      //   `Received POST message for public endpoint ${endpointName} -> namespace ${namespaceUuid} sessionId ${sessionId}`,
-      // );
-      logger.info(`Available session IDs:`, sessionManager.getSessionIds());
-      logger.info(`Looking for sessionId: ${sessionId}`);
       try {
-        logger.info(`Looking up existing session: ${sessionId}`);
-        logger.info(`Available sessions:`, sessionManager.getSessionIds());
+        logger.info(
+          `Looking up existing session: ${sessionId} (active sessions: ${sessionManager.getSessionCount()})`,
+        );
 
         const transport = sessionManager.getSession(sessionId);
         if (!transport) {
           logger.error(
-            `Transport not found for sessionId ${sessionId}. Available sessions:`,
-            sessionManager.getSessionIds(),
+            `Transport not found for sessionId ${sessionId} (active sessions: ${sessionManager.getSessionCount()})`,
           );
           res.status(404).json({
             error: "Session not found",
@@ -289,6 +345,8 @@ streamableHttpRouter.post(
             timestamp: new Date().toISOString(),
           });
         } else {
+          sessionManager.touchSession(sessionId);
+          metaMcpServerPool.touchSession(sessionId);
           logger.info(`Found session ${sessionId}, handling request`);
           normalizeStreamableHttpAcceptHeader(req);
           res.type("application/json");
@@ -299,13 +357,15 @@ streamableHttpRouter.post(
 
         const errorMessage =
           error instanceof Error ? error.message : "Unknown error";
-        res.status(500).json({
-          error: "Internal server error",
-          message: errorMessage,
-          session_id: sessionId,
-          endpoint: endpointName,
-          timestamp: new Date().toISOString(),
-        });
+        if (!res.headersSent) {
+          res.status(500).json({
+            error: "Internal server error",
+            message: errorMessage,
+            session_id: sessionId,
+            endpoint: endpointName,
+            timestamp: new Date().toISOString(),
+          });
+        }
       }
     }
   },
@@ -327,20 +387,14 @@ streamableHttpRouter.delete(
 
     if (sessionId) {
       try {
-        logger.info(`Starting cleanup for session ${sessionId}`);
         logger.info(
-          `Available sessions before cleanup:`,
-          sessionManager.getSessionIds(),
+          `Starting cleanup for session ${sessionId} (active sessions: ${sessionManager.getSessionCount()})`,
         );
 
         await cleanupSession(sessionId);
 
         logger.info(
-          `Public endpoint session ${sessionId} cleaned up successfully`,
-        );
-        logger.info(
-          `Available sessions after cleanup:`,
-          sessionManager.getSessionIds(),
+          `Public endpoint session ${sessionId} cleaned up successfully (remaining sessions: ${sessionManager.getSessionCount()})`,
         );
 
         res.status(200).json({

@@ -91,6 +91,7 @@ export class MetaMcpServerPool {
   ): Promise<MetaMcpServerInstance | undefined> {
     // Check if we already have an active server for this sessionId
     if (this.activeServers[sessionId]) {
+      this.sessionTimestamps[sessionId] = Date.now();
       return this.activeServers[sessionId];
     }
 
@@ -336,6 +337,13 @@ export class MetaMcpServerPool {
       return;
     }
 
+    // Detach synchronously before any await so concurrent cleanups for the
+    // same sessionId become safe no-ops.
+    delete this.activeServers[sessionId];
+    delete this.sessionTimestamps[sessionId];
+    const namespaceUuid = this.sessionToNamespace[sessionId];
+    delete this.sessionToNamespace[sessionId];
+
     clearAdminToolsContext(activeServer.internalSessionId);
 
     // Cleanup the MetaMCP server
@@ -344,22 +352,14 @@ export class MetaMcpServerPool {
     // Also cleanup the corresponding MCP server pool session
     await mcpServerPool.cleanupSession(activeServer.internalSessionId);
 
-    // Remove from active servers
-    delete this.activeServers[sessionId];
-
-    // Clean up session timestamp
-    delete this.sessionTimestamps[sessionId];
-
-    // Get the namespace UUID and create a new idle server if needed.
+    // Create a new idle server for the namespace if needed.
     // Skip idle replenishment for namespaces that require forwarded headers
     // since idle servers can't carry per-client headers.
-    const namespaceUuid = this.sessionToNamespace[sessionId];
     if (namespaceUuid) {
       const cached = this.needsFreshServerCache[namespaceUuid];
       if (!cached || !cached.needsFresh) {
         this.createIdleServerAsync(namespaceUuid);
       }
-      delete this.sessionToNamespace[sessionId];
     }
 
     logger.info(`Cleaned up MetaMCP server pool session ${sessionId}`);
@@ -685,6 +685,16 @@ export class MetaMcpServerPool {
       }
     } catch (error) {
       logger.error("Error during automatic MetaMCP session cleanup:", error);
+    }
+  }
+
+  /**
+   * Refresh a session's last-activity timestamp so SESSION_LIFETIME acts as an
+   * idle timeout rather than a hard creation TTL.
+   */
+  touchSession(sessionId: string): void {
+    if (this.activeServers[sessionId]) {
+      this.sessionTimestamps[sessionId] = Date.now();
     }
   }
 

@@ -39,32 +39,39 @@ function getRequestContext(
 const cleanupSession = async (sessionId: string, transport?: Transport) => {
   logger.info(`Cleaning up SSE session ${sessionId}`);
 
-  try {
-    // Use provided transport or get from session manager
-    const sessionTransport = transport || sessionManager.getSession(sessionId);
+  const sessionTransport = transport || sessionManager.getSession(sessionId);
+  sessionManager.removeSession(sessionId);
 
-    if (sessionTransport) {
+  let cleanupError: unknown;
+
+  if (sessionTransport) {
+    try {
       logger.info(`Closing transport for session ${sessionId}`);
       await sessionTransport.close();
       logger.info(`Transport cleaned up for session ${sessionId}`);
-    } else {
-      logger.info(`No transport found for session ${sessionId}`);
+    } catch (error) {
+      cleanupError = error;
+      logger.error(
+        `Error closing SSE transport for session ${sessionId}:`,
+        error,
+      );
     }
-
-    // Remove from session manager
-    sessionManager.removeSession(sessionId);
-
-    // Clean up MetaMCP server pool session
-    await metaMcpServerPool.cleanupSession(sessionId);
-
-    logger.info(`Session ${sessionId} cleanup completed successfully`);
-  } catch (error) {
-    logger.error(`Error during cleanup of session ${sessionId}:`, error);
-    // Even if cleanup fails, remove the session from manager to prevent memory leaks
-    sessionManager.removeSession(sessionId);
-    logger.info(`Removed orphaned session ${sessionId} due to cleanup error`);
-    throw error;
+  } else {
+    logger.info(`No transport found for session ${sessionId}`);
   }
+
+  try {
+    await metaMcpServerPool.cleanupSession(sessionId);
+  } catch (error) {
+    cleanupError = cleanupError ?? error;
+    logger.error(`Error cleaning up MetaMCP pool session ${sessionId}:`, error);
+  }
+
+  if (cleanupError) {
+    throw cleanupError;
+  }
+
+  logger.info(`Session ${sessionId} cleanup completed successfully`);
 };
 
 sseRouter.get(
@@ -154,6 +161,8 @@ sseRouter.post(
         res.status(404).end("Session not found");
         return;
       }
+      sessionManager.touchSession(sessionId as string);
+      metaMcpServerPool.touchSession(sessionId as string);
       await transport.handlePostMessage(req, res);
     } catch (error) {
       logger.error("Error in public endpoint /message route:", error);
