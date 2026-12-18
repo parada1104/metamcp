@@ -6,12 +6,18 @@ export interface SessionLifetimeManager<T> {
   addSession(sessionId: string, session: T): void;
   removeSession(sessionId: string): void;
   getSession(sessionId: string): T | undefined;
+  touchSession(sessionId: string): void;
   getAllSessions(): Map<string, T>;
   getSessionAge(sessionId: string): number | undefined;
   isSessionExpired(sessionId: string): Promise<boolean>;
   cleanupExpiredSessions(
     cleanupCallback: (sessionId: string, session: T) => Promise<void>,
   ): Promise<void>;
+  evictOverflowSessions(
+    maxSessions: number,
+    cleanupCallback: (sessionId: string, session: T) => Promise<void>,
+    excludeSessionId?: string,
+  ): Promise<string[]>;
   startCleanupTimer(
     cleanupCallback: (sessionId: string, session: T) => Promise<void>,
     intervalMs?: number,
@@ -43,6 +49,17 @@ export class SessionLifetimeManagerImpl<
 
   getSession(sessionId: string): T | undefined {
     return this.sessions.get(sessionId);
+  }
+
+  /**
+   * Refresh a session's last-activity timestamp so SESSION_LIFETIME acts as an
+   * idle timeout (consistent with McpServerPool) and LRU eviction preserves
+   * actively used sessions.
+   */
+  touchSession(sessionId: string): void {
+    if (this.sessions.has(sessionId)) {
+      this.sessionTimestamps.set(sessionId, Date.now());
+    }
   }
 
   getAllSessions(): Map<string, T> {
@@ -107,6 +124,63 @@ export class SessionLifetimeManagerImpl<
         error,
       );
     }
+  }
+
+  /**
+   * Evict the least-recently-used sessions when the active count exceeds
+   * `maxSessions`. Victims are detached synchronously before invoking
+   * `cleanupCallback` so concurrent requests cannot double-evict the same
+   * session while teardown is awaiting.
+   */
+  async evictOverflowSessions(
+    maxSessions: number,
+    cleanupCallback: (sessionId: string, session: T) => Promise<void>,
+    excludeSessionId?: string,
+  ): Promise<string[]> {
+    if (maxSessions <= 0 || this.sessions.size <= maxSessions) {
+      return [];
+    }
+
+    const overflowCount = this.sessions.size - maxSessions;
+    const candidates: Array<{ sessionId: string; timestamp: number }> = [];
+
+    for (const sessionId of this.sessions.keys()) {
+      if (sessionId === excludeSessionId) continue;
+      candidates.push({
+        sessionId,
+        timestamp: this.sessionTimestamps.get(sessionId) ?? 0,
+      });
+    }
+
+    candidates.sort((a, b) => a.timestamp - b.timestamp);
+
+    const victims: Array<{ sessionId: string; session: T }> = [];
+    for (const candidate of candidates) {
+      if (victims.length >= overflowCount) break;
+      const session = this.sessions.get(candidate.sessionId);
+      if (!session) continue;
+      this.sessions.delete(candidate.sessionId);
+      this.sessionTimestamps.delete(candidate.sessionId);
+      victims.push({ sessionId: candidate.sessionId, session });
+    }
+
+    if (victims.length === 0) {
+      return [];
+    }
+
+    const victimIds = victims.map((v) => v.sessionId);
+    logger.info(
+      `Evicting ${victims.length} least-recently-used ${this.name} session(s) ` +
+        `to enforce cap ${maxSessions}: ${victimIds.join(", ")}`,
+    );
+
+    await Promise.allSettled(
+      victims.map(({ sessionId, session }) =>
+        cleanupCallback(sessionId, session),
+      ),
+    );
+
+    return victimIds;
   }
 
   startCleanupTimer(
