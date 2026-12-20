@@ -92,6 +92,146 @@ export function issuersMatch(a: string, b: string): boolean {
   );
 }
 
+function normalizeResourceMetadataUrl(
+  raw: string | null | undefined,
+): URL | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  // Reject fragments including a bare trailing "#", which WHATWG URL strips
+  // so parsed.hash becomes "".
+  if (trimmed.includes("#")) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return null;
+  }
+  if (parsed.hash !== "") {
+    return null;
+  }
+  return parsed;
+}
+
+function splitHeaderRespectingQuotes(value: string): string[] {
+  const parts: string[] = [];
+  let current = "";
+  let inQuotes = false;
+  let escaped = false;
+
+  for (const ch of value) {
+    if (escaped) {
+      current += ch;
+      escaped = false;
+      continue;
+    }
+    if (ch === "\\" && inQuotes) {
+      current += ch;
+      escaped = true;
+      continue;
+    }
+    if (ch === '"') {
+      inQuotes = !inQuotes;
+      current += ch;
+      continue;
+    }
+    if (ch === "," && !inQuotes) {
+      parts.push(current);
+      current = "";
+      continue;
+    }
+    current += ch;
+  }
+  parts.push(current);
+  return parts;
+}
+
+function parseHeaderParamValue(raw: string): string | null {
+  if (!raw) return null;
+  if (raw.startsWith('"')) {
+    let out = "";
+    let escaped = false;
+    let closedAt = -1;
+    for (let i = 1; i < raw.length; i += 1) {
+      const ch = raw[i];
+      if (escaped) {
+        out += ch;
+        escaped = false;
+        continue;
+      }
+      if (ch === "\\") {
+        escaped = true;
+        continue;
+      }
+      if (ch === '"') {
+        closedAt = i;
+        break;
+      }
+      out += ch;
+    }
+    if (closedAt === -1 || raw.slice(closedAt + 1).trim().length > 0) {
+      return null;
+    }
+    return out;
+  }
+  if (/[\s"\\]/.test(raw)) {
+    return null;
+  }
+  return raw;
+}
+
+// Parse RFC 9728 §5.1 `resource_metadata` parameter from a `WWW-Authenticate`
+// header's `Bearer` challenge. Supports quoted and unquoted forms, validates
+// http:/https:, rejects fragments (including bare trailing "#"), and returns
+// null for malformed/invalid values or non-Bearer challenges.
+export function parseResourceMetadataUrlFromAuthenticateHeader(
+  headerValue: string | null | undefined,
+): string | null {
+  if (typeof headerValue !== "string" || !headerValue.trim()) {
+    return null;
+  }
+
+  const segments = splitHeaderRespectingQuotes(headerValue);
+  let inBearerChallenge = false;
+
+  for (const segment of segments) {
+    const trimmed = segment.trim();
+    if (!trimmed) continue;
+
+    const schemeMatch = /^([!#$%&'*+\-.^_`|~0-9A-Za-z]+)\s+([\s\S]+)$/.exec(
+      trimmed,
+    );
+    let paramsPart = trimmed;
+    if (schemeMatch && !schemeMatch[2].startsWith("=")) {
+      inBearerChallenge = schemeMatch[1].toLowerCase() === "bearer";
+      paramsPart = schemeMatch[2];
+    } else if (!trimmed.includes("=")) {
+      inBearerChallenge = trimmed.toLowerCase() === "bearer";
+      continue;
+    }
+
+    if (!inBearerChallenge) continue;
+
+    const eqIndex = paramsPart.indexOf("=");
+    if (eqIndex <= 0) continue;
+
+    const paramName = paramsPart.slice(0, eqIndex).trim().toLowerCase();
+    if (paramName !== "resource_metadata") continue;
+
+    const rawValue = paramsPart.slice(eqIndex + 1).trim();
+    const unquoted = parseHeaderParamValue(rawValue);
+    if (unquoted === null) return null;
+
+    const validated = normalizeResourceMetadataUrl(unquoted);
+    return validated ? validated.href : null;
+  }
+
+  return null;
+}
+
 async function fetchJsonObject(
   url: URL,
   fetchImpl: typeof fetch,
@@ -118,15 +258,12 @@ async function fetchJsonObject(
     return { kind: "network_error" };
   }
 
-  if (response.status >= 500) {
-    throw new UpstreamAuthorizationInitError({
-      code: "discovery_failed",
-      upstreamStatus: response.status,
-      message: `Upstream ${label} endpoint ${url.href} returned HTTP ${response.status}`,
-    });
-  }
-
   if (!response.ok) {
+    if (response.status >= 500) {
+      logger.warn(
+        `[oauth] ${label} endpoint ${url.href} returned HTTP ${response.status}; continuing with remaining candidates`,
+      );
+    }
     return { kind: "not_ok", status: response.status };
   }
 
@@ -157,9 +294,22 @@ async function fetchJsonObject(
 async function discoverProtectedResourceMetadata(
   serverUrl: string,
   fetchImpl: typeof fetch,
+  resourceMetadataUrl?: string,
 ): Promise<OAuthProtectedResourceMetadata | null> {
   const parsed = new URL(serverUrl);
   const candidates: URL[] = [];
+  const seen = new Set<string>();
+  const pushCandidate = (candidate: URL) => {
+    if (!seen.has(candidate.href)) {
+      seen.add(candidate.href);
+      candidates.push(candidate);
+    }
+  };
+
+  const hinted = normalizeResourceMetadataUrl(resourceMetadataUrl);
+  if (hinted) {
+    pushCandidate(hinted);
+  }
 
   if (parsed.pathname !== "/") {
     const cleanPath = parsed.pathname.replace(/\/+$/, "");
@@ -168,12 +318,13 @@ async function discoverProtectedResourceMetadata(
       parsed.origin,
     );
     pathAware.search = parsed.search;
-    candidates.push(pathAware);
+    pushCandidate(pathAware);
   }
-  candidates.push(
+  pushCandidate(
     new URL("/.well-known/oauth-protected-resource", parsed.origin),
   );
 
+  let lastServerErrorStatus: number | undefined;
   let lastNon404Status: number | undefined;
   for (const candidate of candidates) {
     const result = await fetchJsonObject(
@@ -185,15 +336,19 @@ async function discoverProtectedResourceMetadata(
       return result.data as OAuthProtectedResourceMetadata;
     }
     if (result.kind === "not_ok" && result.status !== 404) {
+      if (result.status >= 500) {
+        lastServerErrorStatus = result.status;
+      }
       lastNon404Status = result.status;
     }
   }
 
-  if (lastNon404Status !== undefined) {
+  const failureStatus = lastServerErrorStatus ?? lastNon404Status;
+  if (failureStatus !== undefined) {
     throw new UpstreamAuthorizationInitError({
       code: "discovery_failed",
-      upstreamStatus: lastNon404Status,
-      message: `Upstream protected resource metadata discovery failed with HTTP ${lastNon404Status}`,
+      upstreamStatus: failureStatus,
+      message: `Upstream protected resource metadata discovery failed with HTTP ${failureStatus}`,
     });
   }
 
@@ -222,15 +377,21 @@ function buildAuthorizationServerDiscoveryUrls(
   ];
 }
 
+export interface DiscoverOAuthServerInfoOptions {
+  resourceMetadataUrl?: string;
+}
+
 // Discover Protected Resource Metadata (RFC 9728) and Authorization Server
 // Metadata (RFC 8414 + OIDC Discovery 1.0) for an upstream MCP server.
 export async function discoverOAuthServerInfo(
   serverUrl: string,
   fetchImpl: typeof fetch = fetch,
+  options?: DiscoverOAuthServerInfoOptions,
 ): Promise<DiscoveredOAuthServerInfo> {
   const resourceMetadata = await discoverProtectedResourceMetadata(
     serverUrl,
     fetchImpl,
+    options?.resourceMetadataUrl,
   );
 
   let authorizationServerUrl: string;
@@ -245,6 +406,7 @@ export async function discoverOAuthServerInfo(
   const candidates = buildAuthorizationServerDiscoveryUrls(
     authorizationServerUrl,
   );
+  let lastServerErrorStatus: number | undefined;
   let lastNon404Status: number | undefined;
 
   for (const candidate of candidates) {
@@ -262,15 +424,19 @@ export async function discoverOAuthServerInfo(
       };
     }
     if (result.kind === "not_ok" && result.status !== 404) {
+      if (result.status >= 500) {
+        lastServerErrorStatus = result.status;
+      }
       lastNon404Status = result.status;
     }
   }
 
-  if (lastNon404Status !== undefined) {
+  const failureStatus = lastServerErrorStatus ?? lastNon404Status;
+  if (failureStatus !== undefined) {
     throw new UpstreamAuthorizationInitError({
       code: "discovery_failed",
-      upstreamStatus: lastNon404Status,
-      message: `Upstream authorization server metadata discovery failed with HTTP ${lastNon404Status}`,
+      upstreamStatus: failureStatus,
+      message: `Upstream authorization server metadata discovery failed with HTTP ${failureStatus}`,
     });
   }
 
@@ -380,6 +546,7 @@ export interface InitiateUpstreamOAuthAuthorizationInput {
   serverUrl: string;
   redirectUri: string;
   existingClientInformation: Record<string, unknown> | null | undefined;
+  resourceMetadataUrl?: string;
   fetchImpl?: typeof fetch;
 }
 
@@ -413,6 +580,7 @@ export async function discoverMetadataForTokenEndpoint(args: {
     serverUrl: string,
   ) => Promise<OAuthAuthorizationServerMetadata | null>;
   contextLabel: string;
+  resourceMetadataUrl?: string;
   fetchImpl?: typeof fetch;
 }): Promise<OAuthAuthorizationServerMetadata | null> {
   const hasExplicitTokenEndpoint =
@@ -423,7 +591,13 @@ export async function discoverMetadataForTokenEndpoint(args: {
   }
 
   try {
-    const info = await discoverOAuthServerInfo(args.serverUrl, args.fetchImpl);
+    const info = await discoverOAuthServerInfo(
+      args.serverUrl,
+      args.fetchImpl,
+      args.resourceMetadataUrl
+        ? { resourceMetadataUrl: args.resourceMetadataUrl }
+        : undefined,
+    );
     if (info.authorizationServerMetadata) {
       return info.authorizationServerMetadata;
     }
@@ -632,7 +806,13 @@ export async function initiateUpstreamOAuthAuthorization(
     authorizationServerUrl,
     authorizationServerMetadata: metadata,
     resourceMetadata,
-  } = await discoverOAuthServerInfo(input.serverUrl, fetchImpl);
+  } = await discoverOAuthServerInfo(
+    input.serverUrl,
+    fetchImpl,
+    input.resourceMetadataUrl
+      ? { resourceMetadataUrl: input.resourceMetadataUrl }
+      : undefined,
+  );
 
   validateServerCapabilities(metadata);
 

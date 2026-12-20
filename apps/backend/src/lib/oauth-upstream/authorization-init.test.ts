@@ -7,6 +7,7 @@ import {
   discoverMetadataForTokenEndpoint,
   discoverOAuthServerInfo,
   initiateUpstreamOAuthAuthorization,
+  parseResourceMetadataUrlFromAuthenticateHeader,
   UpstreamAuthorizationInitError,
 } from "./authorization-init";
 import { resolveTokenEndpoint } from "./token-exchange";
@@ -135,6 +136,155 @@ describe("discoverOAuthServerInfo", () => {
       code: "discovery_failed",
       upstreamStatus: 503,
     });
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+  });
+
+  it("falls back to the next PRM candidate when the first returns 503", async () => {
+    const requestedUrls: string[] = [];
+    const fetchImpl = vi.fn<FetchImpl>(async (url) => {
+      const urlStr = String(url);
+      requestedUrls.push(urlStr);
+
+      if (
+        urlStr ===
+        "https://mcp.provider.example/.well-known/oauth-protected-resource/v1/mcp"
+      ) {
+        return textResponse(503, "edge unavailable");
+      }
+      if (
+        urlStr ===
+        "https://mcp.provider.example/.well-known/oauth-protected-resource"
+      ) {
+        return jsonResponse(200, {
+          resource: "https://mcp.provider.example/v1/mcp",
+          authorization_servers: ["https://auth.provider.example"],
+        });
+      }
+      if (
+        urlStr ===
+        "https://auth.provider.example/.well-known/oauth-authorization-server"
+      ) {
+        return jsonResponse(200, {
+          issuer: "https://auth.provider.example",
+          authorization_endpoint: "https://auth.provider.example/authorize",
+          token_endpoint: "https://auth.provider.example/token",
+          response_types_supported: ["code"],
+          code_challenge_methods_supported: ["S256"],
+        });
+      }
+      return textResponse(404, "not found");
+    });
+
+    const info = await discoverOAuthServerInfo(
+      "https://mcp.provider.example/v1/mcp",
+      fetchImpl,
+    );
+
+    expect(requestedUrls).toEqual([
+      "https://mcp.provider.example/.well-known/oauth-protected-resource/v1/mcp",
+      "https://mcp.provider.example/.well-known/oauth-protected-resource",
+      "https://auth.provider.example/.well-known/oauth-authorization-server",
+    ]);
+    expect(info.authorizationServerMetadata?.token_endpoint).toBe(
+      "https://auth.provider.example/token",
+    );
+  });
+
+  it("falls back to OIDC metadata when RFC 8414 returns 503", async () => {
+    const requestedUrls: string[] = [];
+    const fetchImpl = vi.fn<FetchImpl>(async (url) => {
+      const urlStr = String(url);
+      requestedUrls.push(urlStr);
+
+      if (
+        urlStr ===
+        "https://mcp.provider.example/.well-known/oauth-protected-resource/mcp"
+      ) {
+        return jsonResponse(200, {
+          resource: "https://mcp.provider.example/mcp",
+          authorization_servers: ["https://auth.provider.example"],
+        });
+      }
+      if (
+        urlStr ===
+        "https://auth.provider.example/.well-known/oauth-authorization-server"
+      ) {
+        return textResponse(503, "edge unavailable");
+      }
+      if (
+        urlStr ===
+        "https://auth.provider.example/.well-known/openid-configuration"
+      ) {
+        return jsonResponse(200, {
+          issuer: "https://auth.provider.example",
+          authorization_endpoint: "https://auth.provider.example/authorize",
+          token_endpoint: "https://auth.provider.example/token",
+        });
+      }
+      return textResponse(404, "not found");
+    });
+
+    const info = await discoverOAuthServerInfo(
+      "https://mcp.provider.example/mcp",
+      fetchImpl,
+    );
+
+    expect(requestedUrls).toEqual([
+      "https://mcp.provider.example/.well-known/oauth-protected-resource/mcp",
+      "https://auth.provider.example/.well-known/oauth-authorization-server",
+      "https://auth.provider.example/.well-known/openid-configuration",
+    ]);
+    expect(info.authorizationServerMetadata?.token_endpoint).toBe(
+      "https://auth.provider.example/token",
+    );
+  });
+
+  it("prefers 5xx over 4xx when all PRM candidates fail", async () => {
+    const fetchImpl = vi.fn<FetchImpl>(async (url) => {
+      const urlStr = String(url);
+      if (
+        urlStr ===
+        "https://mcp.provider.example/.well-known/oauth-protected-resource/v1/mcp"
+      ) {
+        return textResponse(503, "edge unavailable");
+      }
+      if (
+        urlStr ===
+        "https://mcp.provider.example/.well-known/oauth-protected-resource"
+      ) {
+        return textResponse(403, "forbidden");
+      }
+      return textResponse(404, "not found");
+    });
+
+    await expect(
+      discoverOAuthServerInfo("https://mcp.provider.example/v1/mcp", fetchImpl),
+    ).rejects.toMatchObject({
+      name: "UpstreamAuthorizationInitError",
+      code: "discovery_failed",
+      upstreamStatus: 503,
+    });
+  });
+
+  it("throws discovery_failed with 503 when all authorization server metadata candidates return 503", async () => {
+    const fetchImpl = vi.fn<FetchImpl>(async (url) => {
+      const urlStr = String(url);
+      if (urlStr.includes("oauth-protected-resource")) {
+        return jsonResponse(200, {
+          resource: "https://mcp.provider.example/mcp",
+          authorization_servers: ["https://auth.provider.example"],
+        });
+      }
+      return textResponse(503, "edge unavailable");
+    });
+
+    await expect(
+      discoverOAuthServerInfo("https://mcp.provider.example/mcp", fetchImpl),
+    ).rejects.toMatchObject({
+      name: "UpstreamAuthorizationInitError",
+      code: "discovery_failed",
+      upstreamStatus: 503,
+    });
   });
 
   it("throws UpstreamAuthorizationInitError on malformed 2xx discovery JSON", async () => {
@@ -149,6 +299,215 @@ describe("discoverOAuthServerInfo", () => {
       code: "discovery_malformed",
       upstreamStatus: 200,
     });
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+  });
+
+  it("tries hinted resourceMetadataUrl first and falls back to standard PRM candidates on 503/404", async () => {
+    const requestedUrls: string[] = [];
+    const customPrmUrl =
+      "https://mcp.provider.example/custom/oauth-protected-resource.json";
+    const fetchImpl = vi.fn<FetchImpl>(async (url) => {
+      const urlStr = String(url);
+      requestedUrls.push(urlStr);
+
+      if (urlStr === customPrmUrl) {
+        return jsonResponse(200, {
+          resource: "https://mcp.provider.example/v1/mcp",
+          authorization_servers: ["https://auth.provider.example"],
+        });
+      }
+      if (
+        urlStr ===
+        "https://auth.provider.example/.well-known/oauth-authorization-server"
+      ) {
+        return jsonResponse(200, {
+          issuer: "https://auth.provider.example",
+          authorization_endpoint: "https://auth.provider.example/authorize",
+          token_endpoint: "https://auth.provider.example/token",
+        });
+      }
+      return textResponse(404, "not found");
+    });
+
+    const info = await discoverOAuthServerInfo(
+      "https://mcp.provider.example/v1/mcp",
+      fetchImpl,
+      { resourceMetadataUrl: customPrmUrl },
+    );
+
+    expect(requestedUrls).toEqual([
+      customPrmUrl,
+      "https://auth.provider.example/.well-known/oauth-authorization-server",
+    ]);
+    expect(info.authorizationServerMetadata?.token_endpoint).toBe(
+      "https://auth.provider.example/token",
+    );
+
+    // Fallback when hinted URL returns 503
+    requestedUrls.length = 0;
+    const fallbackFetch = vi.fn<FetchImpl>(async (url) => {
+      const urlStr = String(url);
+      requestedUrls.push(urlStr);
+
+      if (urlStr === customPrmUrl) {
+        return textResponse(503, "hint unavailable");
+      }
+      if (
+        urlStr ===
+        "https://mcp.provider.example/.well-known/oauth-protected-resource/v1/mcp"
+      ) {
+        return jsonResponse(200, {
+          resource: "https://mcp.provider.example/v1/mcp",
+          authorization_servers: ["https://auth.provider.example"],
+        });
+      }
+      if (
+        urlStr ===
+        "https://auth.provider.example/.well-known/oauth-authorization-server"
+      ) {
+        return jsonResponse(200, {
+          issuer: "https://auth.provider.example",
+          authorization_endpoint: "https://auth.provider.example/authorize",
+          token_endpoint: "https://auth.provider.example/token",
+        });
+      }
+      return textResponse(404, "not found");
+    });
+
+    await discoverOAuthServerInfo(
+      "https://mcp.provider.example/v1/mcp",
+      fallbackFetch,
+      { resourceMetadataUrl: customPrmUrl },
+    );
+
+    expect(requestedUrls).toEqual([
+      customPrmUrl,
+      "https://mcp.provider.example/.well-known/oauth-protected-resource/v1/mcp",
+      "https://auth.provider.example/.well-known/oauth-authorization-server",
+    ]);
+  });
+
+  it("ignores invalid resourceMetadataUrl hints (non-HTTP, malformed, fragments including bare #)", async () => {
+    for (const badHint of [
+      "javascript:alert(1)",
+      "ftp://mcp.provider.example/prm",
+      "not-a-url",
+      "https://mcp.provider.example/prm#frag",
+      "https://mcp.provider.example/prm#",
+    ]) {
+      const requestedUrls: string[] = [];
+      const fetchImpl = vi.fn<FetchImpl>(async (url) => {
+        const urlStr = String(url);
+        requestedUrls.push(urlStr);
+        if (
+          urlStr ===
+          "https://mcp.provider.example/.well-known/oauth-protected-resource/v1/mcp"
+        ) {
+          return jsonResponse(200, {
+            resource: "https://mcp.provider.example/v1/mcp",
+            authorization_servers: ["https://auth.provider.example"],
+          });
+        }
+        if (
+          urlStr ===
+          "https://auth.provider.example/.well-known/oauth-authorization-server"
+        ) {
+          return jsonResponse(200, {
+            issuer: "https://auth.provider.example",
+            authorization_endpoint: "https://auth.provider.example/authorize",
+            token_endpoint: "https://auth.provider.example/token",
+          });
+        }
+        return textResponse(404, "not found");
+      });
+
+      await discoverOAuthServerInfo(
+        "https://mcp.provider.example/v1/mcp",
+        fetchImpl,
+        { resourceMetadataUrl: badHint },
+      );
+
+      expect(requestedUrls).toEqual([
+        "https://mcp.provider.example/.well-known/oauth-protected-resource/v1/mcp",
+        "https://auth.provider.example/.well-known/oauth-authorization-server",
+      ]);
+    }
+  });
+});
+
+describe("parseResourceMetadataUrlFromAuthenticateHeader", () => {
+  it("parses quoted and unquoted Bearer resource_metadata URLs", () => {
+    expect(
+      parseResourceMetadataUrlFromAuthenticateHeader(
+        'Bearer realm="mcp", resource_metadata="https://mcp.example.com/.well-known/oauth-protected-resource/custom", scope="read"',
+      ),
+    ).toBe(
+      "https://mcp.example.com/.well-known/oauth-protected-resource/custom",
+    );
+
+    expect(
+      parseResourceMetadataUrlFromAuthenticateHeader(
+        "Bearer resource_metadata=https://mcp.example.com/.well-known/prm, error=invalid_token",
+      ),
+    ).toBe("https://mcp.example.com/.well-known/prm");
+
+    expect(
+      parseResourceMetadataUrlFromAuthenticateHeader(
+        'BEARER RESOURCE_METADATA = "http://localhost:8080/custom/prm?a=1,2"',
+      ),
+    ).toBe("http://localhost:8080/custom/prm?a=1,2");
+  });
+
+  it("ignores non-Bearer schemes, lookalike params, and quoted values from other params", () => {
+    expect(
+      parseResourceMetadataUrlFromAuthenticateHeader(
+        'Basic realm="other", resource_metadata="https://evil.example/prm"',
+      ),
+    ).toBeNull();
+
+    expect(
+      parseResourceMetadataUrlFromAuthenticateHeader(
+        'Bearer realm="a", Negotiate, resource_metadata="https://evil.example/prm"',
+      ),
+    ).toBeNull();
+
+    expect(
+      parseResourceMetadataUrlFromAuthenticateHeader(
+        'Bearer my_resource_metadata="https://evil.example/prm"',
+      ),
+    ).toBeNull();
+
+    expect(
+      parseResourceMetadataUrlFromAuthenticateHeader(
+        'Bearer error_description="see resource_metadata=\\"https://evil.example/prm\\"", resource_metadata="https://good.example/prm"',
+      ),
+    ).toBe("https://good.example/prm");
+
+    expect(
+      parseResourceMetadataUrlFromAuthenticateHeader(
+        'Negotiate, Bearer realm="mcp", resource_metadata="https://good.example/prm"',
+      ),
+    ).toBe("https://good.example/prm");
+  });
+
+  it("rejects malformed, non-HTTP(S), and fragment URLs (including bare #)", () => {
+    for (const header of [
+      null,
+      undefined,
+      "",
+      'Bearer realm="mcp"',
+      'Bearer resource_metadata="javascript:alert(1)"',
+      'Bearer resource_metadata="ftp://mcp.example.com/prm"',
+      'Bearer resource_metadata="not-a-url"',
+      'Bearer resource_metadata="https://mcp.example.com/prm#section"',
+      'Bearer resource_metadata="https://mcp.example.com/prm#"',
+      "Bearer resource_metadata=https://mcp.example.com/prm#",
+      'Bearer resource_metadata="https://mcp.example.com/prm',
+      'Bearer resource_metadata="https://mcp.example.com/prm" trailing',
+      "Bearer resource_metadata=https://mcp.example.com/prm extra",
+    ]) {
+      expect(parseResourceMetadataUrlFromAuthenticateHeader(header)).toBeNull();
+    }
   });
 });
 
@@ -616,6 +975,47 @@ describe("initiateUpstreamOAuthAuthorization", () => {
     },
   );
 
+  it("forwards resourceMetadataUrl option during initiateUpstreamOAuthAuthorization", async () => {
+    const requestedUrls: string[] = [];
+    const customPrmUrl = "https://mcp.example.com/custom-prm.json";
+    const fetchImpl = vi.fn<FetchImpl>(async (url) => {
+      const urlStr = String(url);
+      requestedUrls.push(urlStr);
+      if (urlStr === customPrmUrl) {
+        return jsonResponse(200, {
+          resource: "https://mcp.example.com/v1/mcp",
+          authorization_servers: ["https://auth.example.com"],
+        });
+      }
+      if (
+        urlStr ===
+        "https://auth.example.com/.well-known/oauth-authorization-server"
+      ) {
+        return jsonResponse(200, {
+          issuer: "https://auth.example.com",
+          authorization_endpoint: "https://auth.example.com/authorize",
+          token_endpoint: "https://auth.example.com/token",
+          response_types_supported: ["code"],
+          code_challenge_methods_supported: ["S256"],
+        });
+      }
+      return textResponse(404, "not found");
+    });
+
+    const result = await initiateUpstreamOAuthAuthorization({
+      serverUrl: "https://mcp.example.com/v1/mcp",
+      redirectUri: REDIRECT_URI,
+      existingClientInformation: { client_id: "pre-reg" },
+      resourceMetadataUrl: customPrmUrl,
+      fetchImpl,
+    });
+
+    expect(requestedUrls[0]).toBe(customPrmUrl);
+    expect(new URL(result.authorizationUrl).searchParams.get("resource")).toBe(
+      "https://mcp.example.com/v1/mcp",
+    );
+  });
+
   it("prefers external PRM authorization server over legacy root AS metadata during token discovery", async () => {
     const serverUrl = "https://mcp.example.com/v1/mcp";
     const issuer = "https://issuer.example.com";
@@ -654,5 +1054,54 @@ describe("initiateUpstreamOAuthAuthorization", () => {
     expect(
       resolveTokenEndpoint({ clientInformation, discovered, serverUrl }),
     ).toBe(`${issuer}/token`);
+  });
+
+  it("falls back to root PRM during token discovery when path-aware PRM returns 503", async () => {
+    const serverUrl = "https://mcp.example.com/v1/mcp";
+    const issuer = "https://auth.example.com";
+    const fetchImpl = vi.fn<FetchImpl>(async (url) => {
+      const urlStr = String(url);
+      if (
+        urlStr ===
+        "https://mcp.example.com/.well-known/oauth-protected-resource/v1/mcp"
+      ) {
+        return textResponse(503, "edge unavailable");
+      }
+      if (
+        urlStr ===
+        "https://mcp.example.com/.well-known/oauth-protected-resource"
+      ) {
+        return jsonResponse(200, {
+          resource: serverUrl,
+          authorization_servers: [issuer],
+        });
+      }
+      if (urlStr === `${issuer}/.well-known/oauth-authorization-server`) {
+        return jsonResponse(200, {
+          issuer,
+          authorization_endpoint: `${issuer}/authorize`,
+          token_endpoint: `${issuer}/oauth/token`,
+        });
+      }
+      return textResponse(404, "not found");
+    });
+
+    const discovered = await discoverMetadataForTokenEndpoint({
+      serverUrl,
+      clientInformation: { client_id: "dcr-client" },
+      legacyDiscover: async () => ({
+        token_endpoint: "https://mcp.example.com/legacy-token",
+      }),
+      contextLabel: "test-503-fallback",
+      fetchImpl,
+    });
+
+    expect(
+      resolveTokenEndpoint({
+        clientInformation: { client_id: "dcr-client" },
+        discovered,
+        serverUrl,
+      }),
+    ).toBe(`${issuer}/oauth/token`);
   });
 });
