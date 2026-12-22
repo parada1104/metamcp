@@ -1,0 +1,69 @@
+name: PR checks
+
+on:
+  pull_request:
+  push:
+    branches:
+      - ai-dev
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      # Every check reports its own result, even when another one fails.
+      fail-fast: false
+      matrix:
+        include:
+          - name: lint
+            command: pnpm run lint --continue=always
+            build-packages: false
+          - name: check-types
+            command: pnpm run check-types --continue=always
+            build-packages: true
+          - name: test (backend)
+            command: pnpm --filter backend run test
+            build-packages: true
+          - name: test (frontend)
+            command: pnpm --filter frontend run test
+            build-packages: true
+          - name: build
+            command: pnpm run build
+            build-packages: false
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The version comes from "packageManager" in package.json.
+      - name: Set up pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      # Same Node major as the Dockerfile.
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 20
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      # apps/* import @repo/trpc and @repo/zod-types from their dist folders,
+      # which do not exist in a fresh checkout.
+      - name: Build workspace packages
+        if: matrix.build-packages
+        run: pnpm exec turbo run build --filter='./packages/*'
+
+      - name: Run ${{ matrix.name }}
+        run: ${{ matrix.command }}
