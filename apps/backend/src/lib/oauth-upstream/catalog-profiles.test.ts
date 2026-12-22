@@ -13,16 +13,12 @@ vi.mock("../../utils/logger", () => ({
   default: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
 }));
 
-import {
-  discoverMetadataForTokenEndpoint,
-  initiateUpstreamOAuthAuthorization,
-} from "./authorization-init";
+import { initiateUpstreamOAuthAuthorization } from "./authorization-init";
 import {
   exchangeAuthorizationCode,
   refreshAccessToken,
-  resolveTokenEndpoint,
-  resolveTokenEndpointAuthMethod,
 } from "./token-exchange";
+import { resolveTokenRequestTarget } from "./token-request-target";
 
 type FetchImpl = typeof fetch;
 
@@ -152,25 +148,19 @@ describe("ai-specs-cli HTTP OAuth catalog profiles", () => {
       createHash("sha256").update(init.codeVerifier).digest("base64url"),
     );
 
-    const discovered = await discoverMetadataForTokenEndpoint({
+    // Without the recorded server, as for a session from an older version.
+    const { tokenEndpoint, authMethod } = await resolveTokenRequestTarget({
       serverUrl,
       clientInformation: init.clientInformation,
-      legacyDiscover: async () => null,
-      contextLabel: "trello-exchange",
+      binding: null,
       fetchImpl,
     });
-    const tokenEndpoint = resolveTokenEndpoint({
-      clientInformation: init.clientInformation,
-      discovered,
-      serverUrl,
-    });
     expect(tokenEndpoint).toBe(ATLASSIAN_TOKEN_URL);
-
-    const authMethod = resolveTokenEndpointAuthMethod({
-      clientInformation: init.clientInformation,
-      discovered,
-      hasSecret: false,
+    expect(init.authorizationServer).toMatchObject({
+      token_endpoint: ATLASSIAN_TOKEN_URL,
+      resource: serverUrl,
     });
+
     expect(authMethod).toBe("none");
 
     const tokens = await exchangeAuthorizationCode({
@@ -277,21 +267,18 @@ describe("ai-specs-cli HTTP OAuth catalog profiles", () => {
       "https://auth.atlassian.com/authorize",
     );
 
-    const discovered = await discoverMetadataForTokenEndpoint({
+    // Without the recorded server, as for a session from an older version.
+    const { tokenEndpoint } = await resolveTokenRequestTarget({
       serverUrl,
       clientInformation: init.clientInformation,
-      legacyDiscover: async () => ({
-        token_endpoint: "https://mcp.atlassian.com/legacy-token",
-      }),
-      contextLabel: "atlassian-refresh",
+      binding: null,
       fetchImpl,
     });
-    const tokenEndpoint = resolveTokenEndpoint({
-      clientInformation: init.clientInformation,
-      discovered,
-      serverUrl,
-    });
     expect(tokenEndpoint).toBe(ATLASSIAN_TOKEN_URL);
+    expect(init.authorizationServer).toMatchObject({
+      token_endpoint: ATLASSIAN_TOKEN_URL,
+      resource: serverUrl,
+    });
 
     // Also verify tryRefreshUpstreamTokens resolves the cross-origin token endpoint
     const repos = await import("../../db/repositories");
@@ -397,17 +384,12 @@ describe("ai-specs-cli HTTP OAuth catalog profiles", () => {
     expect(authUrl.searchParams.get("scope")).toBe("read write");
     expect(authUrl.searchParams.get("prompt")).toBeNull();
 
-    const discovered = await discoverMetadataForTokenEndpoint({
+    // Without the recorded server, as for a session from an older version.
+    const { tokenEndpoint } = await resolveTokenRequestTarget({
       serverUrl,
       clientInformation: init.clientInformation,
-      legacyDiscover: async () => null,
-      contextLabel: "linear-exchange",
+      binding: null,
       fetchImpl,
-    });
-    const tokenEndpoint = resolveTokenEndpoint({
-      clientInformation: init.clientInformation,
-      discovered,
-      serverUrl,
     });
     expect(tokenEndpoint).toBe(linearTokenUrl);
 
@@ -489,28 +471,15 @@ describe("ai-specs-cli HTTP OAuth catalog profiles", () => {
     expect(authUrl.searchParams.get("client_id")).toBe(preRegistered.client_id);
     expect(authUrl.searchParams.get("scope")).toBe("api_v3");
 
-    const legacyDiscover = vi.fn(async () => null);
-    const discovered = await discoverMetadataForTokenEndpoint({
+    // Without the recorded server, as for a session from an older version.
+    const { tokenEndpoint, authMethod } = await resolveTokenRequestTarget({
       serverUrl,
       clientInformation: init.clientInformation,
-      legacyDiscover,
-      contextLabel: "openproject-exchange",
+      binding: null,
       fetchImpl,
-    });
-    expect(legacyDiscover).toHaveBeenCalledOnce();
-
-    const tokenEndpoint = resolveTokenEndpoint({
-      clientInformation: init.clientInformation,
-      discovered,
-      serverUrl,
     });
     expect(tokenEndpoint).toBe(preRegistered.token_endpoint);
 
-    const authMethod = resolveTokenEndpointAuthMethod({
-      clientInformation: init.clientInformation,
-      discovered,
-      hasSecret: true,
-    });
     expect(authMethod).toBe("client_secret_post");
 
     const tokens = await exchangeAuthorizationCode({

@@ -7,11 +7,8 @@
 // module is the server-to-server replacement.
 //
 // This is *not* a generic CORS proxy. It only knows how to do RFC 6749
-// authorization-code and refresh-token grants against a token endpoint that
-// is known ahead of time (either from pre-registered client_information or
-// from discovery against the protected resource).
-
-import logger from "../../utils/logger";
+// authorization-code and refresh-token grants against the token endpoint that
+// `token-request-target.ts` resolved.
 
 export type TokenEndpointAuthMethod =
   "none" | "client_secret_basic" | "client_secret_post";
@@ -155,6 +152,8 @@ export interface ExchangeAuthorizationCodeInput {
   clientId: string;
   clientSecret?: string;
   authMethod: TokenEndpointAuthMethod;
+  // RFC 8707 resource indicator, the same one sent in the authorization request.
+  resource?: string;
   fetchImpl?: typeof fetch;
 }
 
@@ -167,6 +166,9 @@ export async function exchangeAuthorizationCode(
     code_verifier: input.codeVerifier,
     redirect_uri: input.redirectUri,
   });
+  if (input.resource) {
+    params.set("resource", input.resource);
+  }
 
   return postFormToToken({
     tokenEndpoint: input.tokenEndpoint,
@@ -185,6 +187,8 @@ export interface RefreshAccessTokenInput {
   clientSecret?: string;
   authMethod: TokenEndpointAuthMethod;
   scope?: string;
+  // RFC 8707 resource indicator, the same one sent in the authorization request.
+  resource?: string;
   fetchImpl?: typeof fetch;
 }
 
@@ -197,6 +201,9 @@ export async function refreshAccessToken(
   });
   if (input.scope) {
     params.set("scope", input.scope);
+  }
+  if (input.resource) {
+    params.set("resource", input.resource);
   }
 
   const tokens = await postFormToToken({
@@ -227,86 +234,6 @@ export interface OAuthAuthorizationServerMetadata {
   scopes_supported?: string[];
   token_endpoint_auth_methods_supported?: string[];
   grant_types_supported?: string[];
-}
-
-// Server-side discovery against `/.well-known/oauth-authorization-server`.
-// Returns null on any *absence* condition (network error, 4xx/5xx, invalid
-// URL) so callers can fall back to client_information or the `/token`
-// path. **Throws** on malformed 2xx responses — silently dropping a
-// misconfigured provider's metadata would mask real upstream bugs.
-export async function discoverAuthorizationServerMetadata(
-  serverUrl: string,
-  fetchImpl: typeof fetch = fetch,
-): Promise<OAuthAuthorizationServerMetadata | null> {
-  let wellKnownUrl: URL;
-  try {
-    wellKnownUrl = new URL(
-      "/.well-known/oauth-authorization-server",
-      serverUrl,
-    );
-  } catch {
-    return null;
-  }
-
-  let response: Response;
-  try {
-    response = await fetchImpl(wellKnownUrl, {
-      headers: { Accept: "application/json" },
-    });
-  } catch (error) {
-    logger.warn(
-      `OAuth discovery failed at ${wellKnownUrl.href}: ${
-        error instanceof Error ? error.message : String(error)
-      }`,
-    );
-    return null;
-  }
-  if (!response.ok) return null;
-
-  // 2xx but malformed: this is a real upstream bug. Throw so the caller's
-  // error path (exchangeToken/refreshToken) surfaces it as
-  // `discovery_malformed` rather than silently behaving as if discovery
-  // wasn't supported.
-  let data: unknown;
-  try {
-    data = await response.json();
-  } catch (error) {
-    throw new Error(
-      `OAuth discovery at ${wellKnownUrl.href} returned 2xx but body was not JSON: ${
-        error instanceof Error ? error.message : String(error)
-      }`,
-    );
-  }
-  if (!data || typeof data !== "object") {
-    throw new Error(
-      `OAuth discovery at ${wellKnownUrl.href} returned 2xx but body was not a JSON object`,
-    );
-  }
-  return data as OAuthAuthorizationServerMetadata;
-}
-
-// Determine the token endpoint to POST against. Priority:
-//   1. `client_information.token_endpoint` (set by the pre-registered-client
-//      UI for providers like Salesforce that publish the endpoint OOB)
-//   2. The `token_endpoint` returned by `.well-known` discovery
-//   3. Fallback to `<server_url>/token` (matches the MCP SDK's behavior)
-export function resolveTokenEndpoint(args: {
-  clientInformation: Record<string, unknown> | null | undefined;
-  discovered: OAuthAuthorizationServerMetadata | null;
-  serverUrl: string;
-}): string {
-  const ci = args.clientInformation as
-    { token_endpoint?: unknown } | null | undefined;
-  if (typeof ci?.token_endpoint === "string" && ci.token_endpoint.length > 0) {
-    return ci.token_endpoint;
-  }
-  if (
-    args.discovered?.token_endpoint &&
-    typeof args.discovered.token_endpoint === "string"
-  ) {
-    return args.discovered.token_endpoint;
-  }
-  return new URL("/token", args.serverUrl).toString();
 }
 
 // Pick the token endpoint auth method, honoring (in order):
@@ -456,7 +383,10 @@ export function isUpstreamUnauthorizedError(error: unknown): boolean {
 
 export function resolveTokenEndpointAuthMethod(args: {
   clientInformation: Record<string, unknown> | null | undefined;
-  discovered: OAuthAuthorizationServerMetadata | null;
+  discovered: Pick<
+    OAuthAuthorizationServerMetadata,
+    "token_endpoint_auth_methods_supported"
+  > | null;
   hasSecret: boolean;
 }): TokenEndpointAuthMethod {
   const declared = (

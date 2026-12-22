@@ -307,6 +307,7 @@ describe("oauth.get / oauth.upsert ownership (finding 1)", () => {
       client_information: {
         client_id: "public-server-client",
         authorization_endpoint: "https://idp.example.com/authorize",
+        token_endpoint: "https://idp.example.com/token",
       },
     });
     mocks.oauthSession.upsert.mockResolvedValue(oauthSession());

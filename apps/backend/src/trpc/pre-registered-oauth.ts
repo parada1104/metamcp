@@ -83,5 +83,7 @@ export async function persistPreRegisteredOAuthClient(
     // OAuthClientInformation. The underlying jsonb column accepts the full
     // RFC 7591 shape we want to round-trip, so we widen via an explicit cast.
     client_information: clientInfo as unknown as OAuthClientInformation,
+    // Recorded for the previous client and endpoints.
+    authorization_server: null,
   });
 }

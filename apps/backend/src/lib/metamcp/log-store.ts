@@ -1,4 +1,5 @@
 import logger from "@/utils/logger";
+import { redactUrlsInText } from "@/utils/redact-url";
 
 export interface MetaMcpLogEntry {
   id: string;
@@ -25,11 +26,11 @@ class MetaMcpLogStore {
       timestamp: new Date(),
       serverName,
       level,
-      message,
+      message: redactUrlsInText(message),
       error: error
-        ? error instanceof Error
-          ? error.message
-          : String(error)
+        ? redactUrlsInText(
+            error instanceof Error ? error.message : String(error),
+          )
         : undefined,
     };
 
