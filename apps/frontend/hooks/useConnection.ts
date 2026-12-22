@@ -48,6 +48,7 @@ import {
   Notification,
   StdErrNotificationSchema,
 } from "../lib/notificationTypes";
+import { clearAuthorized, wasJustAuthorized } from "../lib/oauth-attempt";
 import { createAuthProvider } from "../lib/oauth-provider";
 import { trpc, vanillaTrpcClient } from "../lib/trpc";
 
@@ -63,9 +64,83 @@ function parseSafeAuthorizationUrl(rawUrl: string): URL | null {
   }
 }
 
-// Handles 401 errors from upstream MCP servers. For persisted MCP servers,
-// initiates OAuth server-side (`frontend.oauth.startAuthorization`) so upstream
-// `.well-known/*` and `/register` endpoints do not need browser CORS headers.
+interface RecoveryArgs {
+  mcpServerUuid: string;
+  setConnectionStatus: (status: ConnectionStatus) => void;
+  refreshAttempted: boolean;
+}
+
+async function refreshStoredToken(mcpServerUuid: string): Promise<boolean> {
+  try {
+    const result = await vanillaTrpcClient.frontend.oauth.refreshToken.mutate({
+      mcp_server_uuid: mcpServerUuid,
+    });
+    return result.success;
+  } catch (refreshError) {
+    console.error("Error refreshing OAuth token:", refreshError);
+    return false;
+  }
+}
+
+// Returns true when the caller should reconnect with the refreshed token.
+async function recoverFromUnauthorized({
+  mcpServerUuid,
+  setConnectionStatus,
+  refreshAttempted,
+}: RecoveryArgs): Promise<boolean> {
+  const fail = (message: string) => {
+    toast.error(message);
+    setConnectionStatus("error");
+    return false;
+  };
+
+  if (!refreshAttempted && (await refreshStoredToken(mcpServerUuid))) {
+    return true;
+  }
+
+  if (wasJustAuthorized(mcpServerUuid)) {
+    return fail(
+      "The MCP server rejected the access token right after authorization. Check the scopes and audience configured for this server, then connect again.",
+    );
+  }
+
+  try {
+    const result =
+      await vanillaTrpcClient.frontend.oauth.startAuthorization.mutate({
+        mcp_server_uuid: mcpServerUuid,
+      });
+
+    if (!result.success) {
+      return fail(
+        result.error_description ||
+          result.error ||
+          "Failed to start OAuth authorization",
+      );
+    }
+
+    const safeUrl = parseSafeAuthorizationUrl(result.authorization_url);
+    if (!safeUrl) {
+      return fail("Received an invalid OAuth authorization URL.");
+    }
+    window.location.href = safeUrl.href;
+    return false;
+  } catch (startError) {
+    return fail(
+      startError instanceof Error
+        ? startError.message
+        : "Failed to start OAuth authorization",
+    );
+  }
+}
+
+// Recoveries in progress by server. Connection attempts that fail together
+// share one: a second authorization would replace the `state` and the PKCE
+// verifier of the first, and a second refresh would spend a rotated token.
+const recoveriesInFlight = new Map<string, Promise<boolean>>();
+
+// Handles 401 errors from upstream MCP servers. For persisted MCP servers it
+// tries the stored refresh token first and then authorizes, once. Both run
+// server-side so upstream OAuth endpoints do not need browser CORS headers.
 export async function handleConnectionAuthError({
   error,
   mcpServerUuid,
@@ -73,6 +148,7 @@ export async function handleConnectionAuthError({
   isMetaMCP = false,
   authProvider,
   setConnectionStatus,
+  refreshAttempted = false,
 }: {
   error: unknown;
   mcpServerUuid: string;
@@ -80,6 +156,7 @@ export async function handleConnectionAuthError({
   isMetaMCP?: boolean;
   authProvider: OAuthClientProvider;
   setConnectionStatus: (status: ConnectionStatus) => void;
+  refreshAttempted?: boolean;
 }): Promise<boolean> {
   if (!isUnauthorizedError(error)) {
     return false;
@@ -89,39 +166,16 @@ export async function handleConnectionAuthError({
   sessionStorage.setItem(SESSION_KEYS.MCP_SERVER_UUID, mcpServerUuid);
 
   if (mcpServerUuid && !isMetaMCP) {
-    try {
-      const result =
-        await vanillaTrpcClient.frontend.oauth.startAuthorization.mutate({
-          mcp_server_uuid: mcpServerUuid,
-        });
+    const inFlight = recoveriesInFlight.get(mcpServerUuid);
+    if (inFlight) return inFlight;
 
-      if (result.success) {
-        const safeUrl = parseSafeAuthorizationUrl(result.authorization_url);
-        if (!safeUrl) {
-          toast.error("Received an invalid OAuth authorization URL.");
-          setConnectionStatus("error");
-          return false;
-        }
-        window.location.href = safeUrl.href;
-        return false;
-      }
-
-      toast.error(
-        result.error_description ||
-          result.error ||
-          "Failed to start OAuth authorization",
-      );
-      setConnectionStatus("error");
-      return false;
-    } catch (startError) {
-      toast.error(
-        startError instanceof Error
-          ? startError.message
-          : "Failed to start OAuth authorization",
-      );
-      setConnectionStatus("error");
-      return false;
-    }
+    const recovery = recoverFromUnauthorized({
+      mcpServerUuid,
+      setConnectionStatus,
+      refreshAttempted,
+    }).finally(() => recoveriesInFlight.delete(mcpServerUuid));
+    recoveriesInFlight.set(mcpServerUuid, recovery);
+    return recovery;
   }
 
   const result = await auth(authProvider, {
@@ -374,24 +428,36 @@ export function useConnection({
     );
   });
 
-  const handleAuthError = useMemoizedFn(async (error: unknown) => {
-    return handleConnectionAuthError({
-      error,
-      mcpServerUuid,
-      url,
-      isMetaMCP,
-      authProvider,
-      setConnectionStatus,
-    });
-  });
+  const handleAuthError = useMemoizedFn(
+    async (error: unknown, refreshAttempted: boolean) => {
+      return handleConnectionAuthError({
+        error,
+        mcpServerUuid,
+        url,
+        isMetaMCP,
+        authProvider,
+        setConnectionStatus,
+        refreshAttempted,
+      });
+    },
+  );
 
   const connect = useMemoizedFn(
-    async (_e?: unknown, retryCount: number = 0): Promise<void> => {
+    async (
+      // `userInitiated`: the user pressed connect, so a new authorization is
+      // allowed even if the last one ended in a rejected token.
+      options: { userInitiated?: boolean } = {},
+      retryCount: number = 0,
+    ): Promise<void> => {
       // Skip connection if hook is disabled
       if (!enabled) {
         console.warn("Cannot connect: useConnection hook is disabled");
         setConnectionStatus("disconnected");
         return;
+      }
+
+      if (options.userInitiated) {
+        clearAuthorized(mcpServerUuid);
       }
 
       // For MetaMCP connections, we don't need server data
@@ -626,6 +692,7 @@ export function useConnection({
           await client.connect(transport as Transport);
 
           setClientTransport(transport);
+          clearAuthorized(mcpServerUuid);
 
           capabilities = client.getServerCapabilities();
           const initializeRequest = {
@@ -651,9 +718,9 @@ export function useConnection({
             return;
           }
 
-          const shouldRetry = await handleAuthError(error);
+          const shouldRetry = await handleAuthError(error, retryCount > 0);
           if (shouldRetry) {
-            return connect(undefined, retryCount + 1);
+            return connect({}, retryCount + 1);
           }
           if (is401Error(error)) {
             // Don't set error state if we're about to redirect for auth

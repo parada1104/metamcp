@@ -16,8 +16,10 @@ import {
   resourceUrlFromServerUrl,
 } from "@modelcontextprotocol/sdk/shared/auth-utils.js";
 import { LATEST_PROTOCOL_VERSION } from "@modelcontextprotocol/sdk/types.js";
+import { OAuthAuthorizationServerBinding } from "@repo/zod-types";
 
 import logger from "../../utils/logger";
+import { redactUrlsInText, toLoggableUrl } from "../../utils/redact-url";
 import {
   OAuthAuthorizationServerMetadata,
   UpstreamOAuthError,
@@ -55,7 +57,13 @@ export class UpstreamAuthorizationInitError extends Error {
   }
 }
 
-function assertHttpUrl(raw: string, label: string): URL {
+function describeError(error: unknown): string {
+  return redactUrlsInText(
+    error instanceof Error ? error.message : String(error),
+  );
+}
+
+export function assertHttpUrl(raw: string, label: string): URL {
   let parsed: URL;
   try {
     parsed = new URL(raw);
@@ -251,9 +259,7 @@ async function fetchJsonObject(
     });
   } catch (error) {
     logger.warn(
-      `[oauth] ${label} request failed at ${url.href}: ${
-        error instanceof Error ? error.message : String(error)
-      }`,
+      `[oauth] ${label} request failed at ${toLoggableUrl(url)}: ${describeError(error)}`,
     );
     return { kind: "network_error" };
   }
@@ -261,7 +267,7 @@ async function fetchJsonObject(
   if (!response.ok) {
     if (response.status >= 500) {
       logger.warn(
-        `[oauth] ${label} endpoint ${url.href} returned HTTP ${response.status}; continuing with remaining candidates`,
+        `[oauth] ${label} endpoint ${toLoggableUrl(url)} returned HTTP ${response.status}; continuing with remaining candidates`,
       );
     }
     return { kind: "not_ok", status: response.status };
@@ -274,9 +280,7 @@ async function fetchJsonObject(
     throw new UpstreamAuthorizationInitError({
       code: "discovery_malformed",
       upstreamStatus: response.status,
-      message: `Upstream ${label} endpoint ${url.href} returned 2xx with non-JSON body: ${
-        error instanceof Error ? error.message : String(error)
-      }`,
+      message: `Upstream ${label} endpoint ${toLoggableUrl(url)} returned 2xx with non-JSON body: ${describeError(error)}`,
     });
   }
 
@@ -284,11 +288,47 @@ async function fetchJsonObject(
     throw new UpstreamAuthorizationInitError({
       code: "discovery_malformed",
       upstreamStatus: response.status,
-      message: `Upstream ${label} endpoint ${url.href} returned 2xx without a JSON object`,
+      message: `Upstream ${label} endpoint ${toLoggableUrl(url)} returned 2xx without a JSON object`,
     });
   }
 
   return { kind: "ok", data: data as Record<string, unknown> };
+}
+
+// Tracks why the candidates of one discovery step failed. Only 404 means "this
+// document does not exist"; a server error, any other status or an unreachable
+// host says nothing about what is published, so it must not be mistaken for
+// absence: that would silently select a different authorization server.
+class DiscoveryFailures {
+  private serverErrorStatus: number | undefined;
+  private non404Status: number | undefined;
+  private unreachable = false;
+
+  constructor(private readonly label: string) {}
+
+  record(
+    result: { kind: "not_ok"; status: number } | { kind: "network_error" },
+  ): void {
+    if (result.kind === "network_error") {
+      this.unreachable = true;
+    } else if (result.status !== 404) {
+      if (result.status >= 500) this.serverErrorStatus = result.status;
+      this.non404Status = result.status;
+    }
+  }
+
+  throwIfInconclusive(): void {
+    const status = this.serverErrorStatus ?? this.non404Status;
+    if (status === undefined && !this.unreachable) return;
+    throw new UpstreamAuthorizationInitError({
+      code: "discovery_failed",
+      upstreamStatus: status ?? 0,
+      message:
+        status !== undefined
+          ? `Upstream ${this.label} discovery failed with HTTP ${status}`
+          : `Upstream ${this.label} discovery failed: the server could not be reached`,
+    });
+  }
 }
 
 async function discoverProtectedResourceMetadata(
@@ -324,8 +364,7 @@ async function discoverProtectedResourceMetadata(
     new URL("/.well-known/oauth-protected-resource", parsed.origin),
   );
 
-  let lastServerErrorStatus: number | undefined;
-  let lastNon404Status: number | undefined;
+  const failures = new DiscoveryFailures("protected resource metadata");
   for (const candidate of candidates) {
     const result = await fetchJsonObject(
       candidate,
@@ -335,22 +374,9 @@ async function discoverProtectedResourceMetadata(
     if (result.kind === "ok") {
       return result.data as OAuthProtectedResourceMetadata;
     }
-    if (result.kind === "not_ok" && result.status !== 404) {
-      if (result.status >= 500) {
-        lastServerErrorStatus = result.status;
-      }
-      lastNon404Status = result.status;
-    }
+    failures.record(result);
   }
-
-  const failureStatus = lastServerErrorStatus ?? lastNon404Status;
-  if (failureStatus !== undefined) {
-    throw new UpstreamAuthorizationInitError({
-      code: "discovery_failed",
-      upstreamStatus: failureStatus,
-      message: `Upstream protected resource metadata discovery failed with HTTP ${failureStatus}`,
-    });
-  }
+  failures.throwIfInconclusive();
 
   return null;
 }
@@ -406,8 +432,7 @@ export async function discoverOAuthServerInfo(
   const candidates = buildAuthorizationServerDiscoveryUrls(
     authorizationServerUrl,
   );
-  let lastServerErrorStatus: number | undefined;
-  let lastNon404Status: number | undefined;
+  const failures = new DiscoveryFailures("authorization server metadata");
 
   for (const candidate of candidates) {
     const result = await fetchJsonObject(
@@ -423,22 +448,9 @@ export async function discoverOAuthServerInfo(
         resourceMetadata,
       };
     }
-    if (result.kind === "not_ok" && result.status !== 404) {
-      if (result.status >= 500) {
-        lastServerErrorStatus = result.status;
-      }
-      lastNon404Status = result.status;
-    }
+    failures.record(result);
   }
-
-  const failureStatus = lastServerErrorStatus ?? lastNon404Status;
-  if (failureStatus !== undefined) {
-    throw new UpstreamAuthorizationInitError({
-      code: "discovery_failed",
-      upstreamStatus: failureStatus,
-      message: `Upstream authorization server metadata discovery failed with HTTP ${failureStatus}`,
-    });
-  }
+  failures.throwIfInconclusive();
 
   return {
     authorizationServerUrl,
@@ -492,9 +504,7 @@ async function registerDynamicClient(args: {
     throw new UpstreamAuthorizationInitError({
       code: "dcr_network_error",
       upstreamStatus: 0,
-      message: `Failed to reach dynamic client registration endpoint ${registrationUrl.href}: ${
-        error instanceof Error ? error.message : String(error)
-      }`,
+      message: `Failed to reach dynamic client registration endpoint ${toLoggableUrl(registrationUrl)}: ${describeError(error)}`,
     });
   }
 
@@ -565,56 +575,11 @@ export interface InitiateUpstreamOAuthAuthorizationResult {
   expectedState: string;
   issuer: string;
   registeredNewClient: boolean;
+  // Persist with the session: the exchange and later refreshes go here.
+  authorizationServer: OAuthAuthorizationServerBinding;
 }
 
-// Discovery helper for token exchange / refresh: when an explicit
-// `client_information.token_endpoint` is configured, keeps the legacy direct
-// `/.well-known/oauth-authorization-server` probe only. Otherwise probes RFC
-// 9728 Protected Resource Metadata + RFC 8414/OIDC discovery first so an
-// external authorization server advertised via PRM wins even when the resource
-// server also serves legacy root metadata, falling back to `legacyDiscover`.
-export async function discoverMetadataForTokenEndpoint(args: {
-  serverUrl: string;
-  clientInformation: Record<string, unknown> | null | undefined;
-  legacyDiscover: (
-    serverUrl: string,
-  ) => Promise<OAuthAuthorizationServerMetadata | null>;
-  contextLabel: string;
-  resourceMetadataUrl?: string;
-  fetchImpl?: typeof fetch;
-}): Promise<OAuthAuthorizationServerMetadata | null> {
-  const hasExplicitTokenEndpoint =
-    typeof args.clientInformation?.token_endpoint === "string" &&
-    args.clientInformation.token_endpoint.length > 0;
-  if (hasExplicitTokenEndpoint) {
-    return args.legacyDiscover(args.serverUrl);
-  }
-
-  try {
-    const info = await discoverOAuthServerInfo(
-      args.serverUrl,
-      args.fetchImpl,
-      args.resourceMetadataUrl
-        ? { resourceMetadataUrl: args.resourceMetadataUrl }
-        : undefined,
-    );
-    if (info.authorizationServerMetadata) {
-      return info.authorizationServerMetadata;
-    }
-  } catch (discoveryError) {
-    logger.warn(
-      `[oauth] RFC 9728 discovery failed during ${args.contextLabel}: ${
-        discoveryError instanceof Error
-          ? discoveryError.message
-          : String(discoveryError)
-      }`,
-    );
-  }
-
-  return args.legacyDiscover(args.serverUrl);
-}
-
-function nonEmptyString(value: unknown): string | undefined {
+export function nonEmptyString(value: unknown): string | undefined {
   if (typeof value !== "string") return undefined;
   const trimmed = value.trim();
   return trimmed.length > 0 ? trimmed : undefined;
@@ -650,7 +615,7 @@ function validateServerCapabilities(
 // validate HTTP(S) without fragment (RFC 8707 §2) against the MCP server URL,
 // and emit the metadata value verbatim so pathless indicators do not gain a
 // trailing slash.
-function resolveResourceIndicator(
+export function resolveResourceIndicator(
   serverUrl: string,
   resourceMetadata: OAuthProtectedResourceMetadata | null,
 ): string | undefined {
@@ -681,10 +646,37 @@ function resolveResourceIndicator(
   if (!allowed) {
     throw new UpstreamAuthorizationInitError({
       code: "invalid_resource_metadata",
-      message: `Protected resource "${configuredResource}" is invalid or does not match MCP server URL`,
+      message: `Protected resource "${redactUrlsInText(configuredResource)}" is invalid or does not match MCP server URL`,
     });
   }
   return configuredResource;
+}
+
+// Record the authorization server a flow talks to. The token endpoint is only
+// ever one that was configured or published: `<server>/token` is not assumed.
+export function buildAuthorizationServerBinding(args: {
+  issuer: string;
+  tokenEndpoint: string | undefined;
+  metadata: OAuthAuthorizationServerMetadata | null;
+  resource: string | undefined;
+}): OAuthAuthorizationServerBinding {
+  if (!args.tokenEndpoint) {
+    throw new UpstreamAuthorizationInitError({
+      code: "token_endpoint_unknown",
+      message:
+        "The authorization server does not publish a token endpoint. Set it in the server's advanced OAuth settings.",
+    });
+  }
+  assertHttpUrl(args.tokenEndpoint, "token_endpoint");
+  const authMethods = args.metadata?.token_endpoint_auth_methods_supported;
+  return {
+    issuer: args.issuer,
+    token_endpoint: args.tokenEndpoint,
+    ...(Array.isArray(authMethods) && {
+      token_endpoint_auth_methods_supported: authMethods,
+    }),
+    ...(args.resource && { resource: args.resource }),
+  };
 }
 
 async function resolveOrRegisterClient(args: {
@@ -705,10 +697,17 @@ async function resolveOrRegisterClient(args: {
     existingClientId !== undefined &&
     (!existingIssuer || issuersMatch(existingIssuer, args.effectiveIssuer));
 
-  let resolvedScope =
-    (canReuse ? nonEmptyString(args.existing?.scope) : undefined) ??
-    normalizeScopeList(args.resourceMetadata?.scopes_supported) ??
-    normalizeScopeList(args.metadata?.scopes_supported);
+  // Scope selection (same order as the MCP SDK): the one the user configured,
+  // then the ones the resource publishes, else none, which leaves the choice to
+  // the authorization server. Its own `scopes_supported` lists everything it can
+  // grant, not what this resource needs. A client with an `issuer` came from
+  // dynamic registration, so its `scope` is what the server echoed back rather
+  // than something the user chose.
+  const resolvedScope =
+    (canReuse && !existingIssuer
+      ? nonEmptyString(args.existing?.scope)
+      : undefined) ??
+    normalizeScopeList(args.resourceMetadata?.scopes_supported);
 
   if (canReuse && args.existing && existingClientId) {
     return {
@@ -738,8 +737,6 @@ async function resolveOrRegisterClient(args: {
     scope: resolvedScope,
     fetchImpl: args.fetchImpl,
   });
-
-  resolvedScope ??= nonEmptyString(registered.scope);
 
   return {
     clientInformation: {
@@ -848,6 +845,15 @@ export async function initiateUpstreamOAuthAuthorization(
     resource,
   });
 
+  const authorizationServer = buildAuthorizationServerBinding({
+    issuer: effectiveIssuer,
+    tokenEndpoint:
+      nonEmptyString(clientInformation.token_endpoint) ??
+      nonEmptyString(metadata?.token_endpoint),
+    metadata,
+    resource,
+  });
+
   return {
     authorizationUrl,
     clientInformation,
@@ -855,5 +861,6 @@ export async function initiateUpstreamOAuthAuthorization(
     expectedState,
     issuer: effectiveIssuer,
     registeredNewClient,
+    authorizationServer,
   };
 }

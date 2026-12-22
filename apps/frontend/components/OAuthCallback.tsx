@@ -6,6 +6,7 @@ import { useEffect, useRef, useState } from "react";
 import { useTranslations } from "@/hooks/useTranslations";
 
 import { getServerSpecificKey, SESSION_KEYS } from "../lib/constants";
+import { markAuthorized } from "../lib/oauth-attempt";
 import { vanillaTrpcClient } from "../lib/trpc";
 
 type CallbackStatus =
@@ -114,6 +115,7 @@ const OAuthCallback = () => {
         // Backend persisted tokens directly into oauth_sessions; we no
         // longer need to mirror anything from sessionStorage.
         clearOAuthSessionKeys(serverUrl);
+        markAuthorized(mcpServerUuid);
 
         window.location.href = `/mcp-servers/${mcpServerUuid}`;
       } catch (error) {

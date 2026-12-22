@@ -24,16 +24,18 @@ import { ServerParameters } from "@repo/zod-types";
 
 import { oauthSessionsRepository } from "../../db/repositories";
 import logger from "../../utils/logger";
-import { discoverMetadataForTokenEndpoint } from "./authorization-init";
+import { toLoggableUrl } from "../../utils/redact-url";
+import { UpstreamAuthorizationInitError } from "./authorization-init";
 import {
-  discoverAuthorizationServerMetadata,
   OAuthTokens,
   redactToken,
   refreshAccessToken,
-  resolveTokenEndpoint,
-  resolveTokenEndpointAuthMethod,
   UpstreamTokenError,
 } from "./token-exchange";
+import {
+  resolveTokenRequestTarget,
+  TokenRequestTarget,
+} from "./token-request-target";
 
 export interface RefreshResult {
   status:
@@ -138,26 +140,33 @@ async function doRefresh(
       ? (clientInformation.client_secret as string)
       : undefined;
 
-  const discovered = await discoverMetadataForTokenEndpoint({
-    serverUrl: serverParams.url,
-    clientInformation,
-    legacyDiscover: discoverAuthorizationServerMetadata,
-    contextLabel: `refresh (server=${serverParams.uuid})`,
-  });
-  const tokenEndpoint = resolveTokenEndpoint({
-    clientInformation,
-    discovered,
-    serverUrl: serverParams.url,
-  });
-  const authMethod = resolveTokenEndpointAuthMethod({
-    clientInformation,
-    discovered,
-    hasSecret: Boolean(clientSecret),
-  });
+  let target: TokenRequestTarget;
+  try {
+    target = await resolveTokenRequestTarget({
+      serverUrl: serverParams.url,
+      clientInformation,
+      binding: session.authorization_server,
+    });
+  } catch (error) {
+    if (!(error instanceof UpstreamAuthorizationInitError)) throw error;
+    // Nothing was sent: the tokens stay as they are for a later attempt.
+    logger.warn(
+      `[oauth] refresh skipped, token endpoint not resolved — ` +
+        `server=${serverParams.uuid} error=${error.code} ` +
+        `status=${error.upstreamStatus ?? "n/a"}`,
+    );
+    return {
+      status: "failed",
+      error: error.code,
+      errorDescription: error.message,
+      upstreamStatus: error.upstreamStatus,
+    };
+  }
+  const { tokenEndpoint, authMethod } = target;
 
   logger.info(
     `[oauth] proxy 401 → refreshing tokens — server=${serverParams.uuid} ` +
-      `(${serverParams.name}) token_endpoint=${tokenEndpoint} ` +
+      `(${serverParams.name}) token_endpoint=${toLoggableUrl(tokenEndpoint)} ` +
       `auth_method=${authMethod} ` +
       `refresh_token=${redactToken(currentTokens.refresh_token)}`,
   );
@@ -174,6 +183,7 @@ async function doRefresh(
         typeof currentTokens.scope === "string"
           ? currentTokens.scope
           : undefined,
+      resource: target.resource,
     });
   } catch (error) {
     if (error instanceof UpstreamTokenError) {
@@ -201,6 +211,7 @@ async function doRefresh(
   await oauthSessionsRepository.upsert({
     mcp_server_uuid: serverParams.uuid,
     tokens: newTokens,
+    ...(target.discovered && { authorization_server: target.discovered }),
   });
 
   logger.info(

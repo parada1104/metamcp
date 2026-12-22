@@ -3,6 +3,7 @@ import {
   McpServerErrorStatusEnum,
   McpServerStatusEnum,
   McpServerTypeEnum,
+  OAuthAuthorizationServerBinding,
   UpstreamTokenResponse,
 } from "@repo/zod-types";
 import { sql } from "drizzle-orm";
@@ -122,6 +123,12 @@ export const oauthSessionsTable = pgTable(
     // on success (one-shot). NEVER returned to the frontend — the
     // serializer strips it.
     expected_state: text("expected_state"),
+    // Authorization server recorded when the flow starts; the only place the
+    // tokens of this row are exchanged or refreshed. NULL for rows created
+    // before the column existed.
+    authorization_server: jsonb(
+      "authorization_server",
+    ).$type<OAuthAuthorizationServerBinding>(),
     created_at: timestamp("created_at", { withTimezone: true })
       .notNull()
       .defaultNow(),

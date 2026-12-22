@@ -127,10 +127,10 @@ function McpInspectorContent() {
   const handleConnectionToggle = useMemoizedFn(() => {
     if (connection.connectionStatus === "connected") {
       connection.disconnect().then(() => {
-        connection.connect();
+        connection.connect({ userInitiated: true });
       });
     } else {
-      connection.connect();
+      connection.connect({ userInitiated: true });
     }
   });
 

@@ -4,13 +4,12 @@ import { StartOAuthAuthorizationRequestSchema } from "@repo/zod-types";
 import { describe, expect, it, vi } from "vitest";
 
 import {
-  discoverMetadataForTokenEndpoint,
   discoverOAuthServerInfo,
   initiateUpstreamOAuthAuthorization,
   parseResourceMetadataUrlFromAuthenticateHeader,
   UpstreamAuthorizationInitError,
 } from "./authorization-init";
-import { resolveTokenEndpoint } from "./token-exchange";
+import { resolveTokenRequestTarget } from "./token-request-target";
 
 type FetchImpl = typeof fetch;
 
@@ -1041,19 +1040,14 @@ describe("initiateUpstreamOAuthAuthorization", () => {
       fetchImpl,
     });
 
-    const discovered = await discoverMetadataForTokenEndpoint({
+    const target = await resolveTokenRequestTarget({
       serverUrl,
       clientInformation,
-      legacyDiscover: async () => ({
-        token_endpoint: "https://mcp.example.com/legacy-token",
-      }),
-      contextLabel: "test",
+      binding: null,
       fetchImpl,
     });
 
-    expect(
-      resolveTokenEndpoint({ clientInformation, discovered, serverUrl }),
-    ).toBe(`${issuer}/token`);
+    expect(target.tokenEndpoint).toBe(`${issuer}/token`);
   });
 
   it("falls back to root PRM during token discovery when path-aware PRM returns 503", async () => {
@@ -1086,22 +1080,13 @@ describe("initiateUpstreamOAuthAuthorization", () => {
       return textResponse(404, "not found");
     });
 
-    const discovered = await discoverMetadataForTokenEndpoint({
+    const target = await resolveTokenRequestTarget({
       serverUrl,
       clientInformation: { client_id: "dcr-client" },
-      legacyDiscover: async () => ({
-        token_endpoint: "https://mcp.example.com/legacy-token",
-      }),
-      contextLabel: "test-503-fallback",
+      binding: null,
       fetchImpl,
     });
 
-    expect(
-      resolveTokenEndpoint({
-        clientInformation: { client_id: "dcr-client" },
-        discovered,
-        serverUrl,
-      }),
-    ).toBe(`${issuer}/oauth/token`);
+    expect(target.tokenEndpoint).toBe(`${issuer}/oauth/token`);
   });
 });

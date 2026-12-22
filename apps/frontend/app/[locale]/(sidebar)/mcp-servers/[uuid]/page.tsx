@@ -199,7 +199,7 @@ export default function McpServerDetailPage({
     if (connection.connectionStatus === "connected") {
       connection.disconnect();
     } else {
-      connection.connect();
+      connection.connect({ userInitiated: true });
     }
   };
 

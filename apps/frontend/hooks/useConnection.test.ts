@@ -5,6 +5,7 @@ import { SESSION_KEYS } from "@/lib/constants";
 
 const mockAuth = vi.fn();
 const mockStartAuthorizationMutate = vi.fn();
+const mockRefreshTokenMutate = vi.fn();
 const mockToastError = vi.fn();
 
 vi.mock("@modelcontextprotocol/sdk/client/auth.js", () => ({
@@ -22,6 +23,9 @@ vi.mock("../lib/trpc", () => ({
   vanillaTrpcClient: {
     frontend: {
       oauth: {
+        refreshToken: {
+          mutate: (...args: unknown[]) => mockRefreshTokenMutate(...args),
+        },
         startAuthorization: {
           mutate: (...args: unknown[]) => mockStartAuthorizationMutate(...args),
         },
@@ -41,6 +45,10 @@ describe("handleConnectionAuthError", () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    mockRefreshTokenMutate.mockResolvedValue({
+      success: false,
+      error: "no_refresh_token",
+    });
     storage = new Map<string, string>();
     fakeWindow = {
       location: { href: "https://metamcp.example.com/mcp-servers" },
@@ -249,5 +257,92 @@ describe("handleConnectionAuthError", () => {
     expect(mockAuth).not.toHaveBeenCalled();
     expect(mockToastError).not.toHaveBeenCalled();
     expect(setConnectionStatus).not.toHaveBeenCalled();
+  });
+
+  describe("rejected and expired tokens", () => {
+    const AUTHORIZED_KEY = `mcp_oauth_authorized_${SERVER_UUID}`;
+    const AUTHORIZE_URL = "https://auth.upstream.example/authorize?state=abc";
+    const wrapped401 = () =>
+      new McpError(ErrorCode.InternalError, "unauthorized", {
+        status: 401,
+        code: 401,
+      });
+
+    // One page load: connect, and reconnect while the handler asks for it.
+    // `accepts` says whether the MCP server takes the current token.
+    const loadPage = async (accepts: () => boolean) => {
+      const { handleConnectionAuthError } = await import("./useConnection");
+      const setConnectionStatus = vi.fn();
+      for (let retryCount = 0; retryCount < 10; retryCount++) {
+        if (accepts()) return { connected: true, setConnectionStatus };
+        const shouldRetry = await handleConnectionAuthError({
+          error: wrapped401(),
+          mcpServerUuid: SERVER_UUID,
+          url: SERVER_URL,
+          authProvider: dummyAuthProvider,
+          setConnectionStatus,
+          refreshAttempted: retryCount > 0,
+        });
+        if (!shouldRetry) return { connected: false, setConnectionStatus };
+      }
+      throw new Error("reconnected 10 times without stopping");
+    };
+
+    beforeEach(() => {
+      mockStartAuthorizationMutate.mockResolvedValue({
+        success: true,
+        authorization_url: AUTHORIZE_URL,
+      });
+    });
+
+    it("refreshes an expired token and reconnects without asking for consent", async () => {
+      let fresh = false;
+      mockRefreshTokenMutate.mockImplementation(async () => {
+        fresh = true;
+        return { success: true, message: "OAuth tokens refreshed" };
+      });
+
+      const page = await loadPage(() => fresh);
+
+      expect(page.connected).toBe(true);
+      expect(mockRefreshTokenMutate).toHaveBeenCalledTimes(1);
+      expect(mockStartAuthorizationMutate).not.toHaveBeenCalled();
+    });
+
+    it("authorizes once, then reports the error, when the server rejects every token", async () => {
+      mockRefreshTokenMutate.mockResolvedValue({
+        success: true,
+        message: "OAuth tokens refreshed",
+      });
+
+      let last;
+      for (let visit = 0; visit < 5; visit++) {
+        fakeWindow.location.href = "https://metamcp.example.com/mcp-servers";
+        last = await loadPage(() => false);
+        if (fakeWindow.location.href !== AUTHORIZE_URL) break;
+        // The provider approves silently and the callback page returns here.
+        storage.set(AUTHORIZED_KEY, "1");
+      }
+
+      expect(mockStartAuthorizationMutate).toHaveBeenCalledTimes(1);
+      expect(fakeWindow.location.href).not.toBe(AUTHORIZE_URL);
+      expect(last?.setConnectionStatus).toHaveBeenLastCalledWith("error");
+      expect(mockToastError).toHaveBeenCalledTimes(1);
+      // One refresh per page load, never a tight loop.
+      expect(mockRefreshTokenMutate).toHaveBeenCalledTimes(2);
+    });
+
+    it("falls back to authorization when the refresh call itself fails", async () => {
+      mockRefreshTokenMutate.mockRejectedValue(new Error("Network failure"));
+      await loadPage(() => false);
+      expect(mockStartAuthorizationMutate).toHaveBeenCalledTimes(1);
+      expect(fakeWindow.location.href).toBe(AUTHORIZE_URL);
+    });
+
+    it("shares one recovery between concurrent connection attempts", async () => {
+      await Promise.all([loadPage(() => false), loadPage(() => false)]);
+      expect(mockRefreshTokenMutate).toHaveBeenCalledTimes(1);
+      expect(mockStartAuthorizationMutate).toHaveBeenCalledTimes(1);
+    });
   });
 });

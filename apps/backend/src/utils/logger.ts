@@ -1,5 +1,8 @@
 import { createWriteStream, WriteStream } from "fs";
 import { format } from "util";
+
+import { redactUrlsInText } from "./redact-url";
+
 const { LOG_LEVEL } = process.env;
 
 const validLogLevels = ["all", "info", "errors-only", "none"] as const;
@@ -61,7 +64,8 @@ export class Logger {
     level: "DEBUG" | "INFO" | "WARN" | "ERROR",
     ...args: unknown[]
   ) {
-    const logMessage = format(...(args as unknown[]));
+    // Errors from fetch/URL can quote a full server URL, credentials included.
+    const logMessage = redactUrlsInText(format(...(args as unknown[])));
     const formattedMessage = `[${level}] ${this.formatDate(new Date())} | ${logMessage}\n`;
     outputStream.write(formattedMessage);
 

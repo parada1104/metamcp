@@ -187,6 +187,7 @@ describe("persistPreRegisteredOAuthClient", () => {
         authorization_endpoint: "https://login.salesforce.com/oauth2/authorize",
         token_endpoint: "https://login.salesforce.com/oauth2/token",
       }),
+      authorization_server: null,
     });
   });
 

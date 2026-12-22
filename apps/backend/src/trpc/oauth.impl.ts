@@ -14,6 +14,7 @@ import {
 import { z } from "zod";
 
 import logger from "@/utils/logger";
+import { toLoggableUrl } from "@/utils/redact-url";
 
 import {
   mcpServersRepository,
@@ -31,20 +32,18 @@ import { clearOverrideCache } from "../lib/metamcp/metamcp-middleware/tool-overr
 import { metaMcpServerPool } from "../lib/metamcp/metamcp-server-pool";
 import { convertDbServerToParams } from "../lib/metamcp/utils";
 import {
-  discoverMetadataForTokenEndpoint,
   initiateUpstreamOAuthAuthorization,
+  issuersMatch,
   UpstreamAuthorizationInitError,
 } from "../lib/oauth-upstream/authorization-init";
 import { tryRefreshUpstreamTokens } from "../lib/oauth-upstream/refresh-on-401";
 import {
-  discoverAuthorizationServerMetadata,
   exchangeAuthorizationCode,
   OAuthTokens,
   redactToken,
-  resolveTokenEndpoint,
-  resolveTokenEndpointAuthMethod,
   UpstreamTokenError,
 } from "../lib/oauth-upstream/token-exchange";
+import { resolveTokenRequestTarget } from "../lib/oauth-upstream/token-request-target";
 
 // The redirect_uri passed in the token request MUST byte-match the one the
 // SDK sent on the /authorize call. The frontend computes it as
@@ -75,6 +74,17 @@ function upstreamErrorResponse(error: UpstreamTokenError) {
     error: error.oauthError?.error ?? "upstream_error",
     error_description: error.oauthError?.error_description ?? error.message,
     upstream_status: error.status,
+  };
+}
+
+function initErrorResponse(error: UpstreamAuthorizationInitError) {
+  return {
+    success: false as const,
+    error: error.code,
+    error_description: error.message,
+    ...(error.upstreamStatus !== undefined
+      ? { upstream_status: error.upstreamStatus }
+      : {}),
   };
 }
 
@@ -304,6 +314,13 @@ export const oauthImplementations = {
         ...(input.expected_state && {
           expected_state: input.expected_state,
         }),
+        // The browser runs the SDK's own flow when it writes any of these, so
+        // the authorization server recorded by `startAuthorization` no longer
+        // describes the row. Without it the next token request discovers the
+        // server instead of trusting a stale one.
+        ...((input.client_information ||
+          input.tokens ||
+          input.code_verifier) && { authorization_server: null }),
       });
 
       if (!session) {
@@ -423,28 +440,29 @@ export const oauthImplementations = {
         ? (clientInformation.client_secret as string)
         : undefined;
 
-    const discovered = await discoverMetadataForTokenEndpoint({
-      serverUrl,
-      clientInformation,
-      legacyDiscover: discoverAuthorizationServerMetadata,
-      contextLabel: `exchangeToken (server=${input.mcp_server_uuid})`,
-    });
-    const tokenEndpoint = resolveTokenEndpoint({
-      clientInformation,
-      discovered,
-      serverUrl,
-    });
-    const authMethod = resolveTokenEndpointAuthMethod({
-      clientInformation,
-      discovered,
-      hasSecret: Boolean(clientSecret),
-    });
+    let target;
+    try {
+      target = await resolveTokenRequestTarget({
+        serverUrl,
+        clientInformation,
+        binding: session.authorization_server,
+      });
+    } catch (error) {
+      if (!(error instanceof UpstreamAuthorizationInitError)) throw error;
+      logger.warn(
+        `[oauth] code not exchanged, token endpoint not resolved — ` +
+          `server=${input.mcp_server_uuid} error=${error.code} ` +
+          `status=${error.upstreamStatus ?? "n/a"}`,
+      );
+      return initErrorResponse(error);
+    }
+    const { tokenEndpoint, authMethod } = target;
 
     const redirectUri = resolveRedirectUri();
 
     logger.info(
       `[oauth] exchanging code for tokens — server=${input.mcp_server_uuid} ` +
-        `token_endpoint=${tokenEndpoint} auth_method=${authMethod} ` +
+        `token_endpoint=${toLoggableUrl(tokenEndpoint)} auth_method=${authMethod} ` +
         `code=${redactToken(input.code)}`,
     );
 
@@ -458,6 +476,7 @@ export const oauthImplementations = {
         clientId,
         clientSecret,
         authMethod,
+        resource: target.resource,
       });
     } catch (error) {
       if (error instanceof UpstreamTokenError) {
@@ -480,6 +499,7 @@ export const oauthImplementations = {
     await oauthSessionsRepository.upsert({
       mcp_server_uuid: input.mcp_server_uuid,
       tokens,
+      ...(target.discovered && { authorization_server: target.discovered }),
     });
 
     // One-shot clear: with the upstream exchange successful, the
@@ -617,14 +637,7 @@ export const oauthImplementations = {
           `[oauth] startAuthorization failed — server=${input.mcp_server_uuid} ` +
             `error=${error.code} status=${error.upstreamStatus ?? "n/a"}`,
         );
-        return {
-          success: false as const,
-          error: error.code,
-          error_description: error.message,
-          ...(error.upstreamStatus !== undefined
-            ? { upstream_status: error.upstreamStatus }
-            : {}),
-        };
+        return initErrorResponse(error);
       }
       logger.error(
         `[oauth] startAuthorization unexpected error for server ${input.mcp_server_uuid}:`,
@@ -633,16 +646,33 @@ export const oauthImplementations = {
       throw error;
     }
 
+    // This write replaces the client and the recorded authorization server. A
+    // refresh token issued to the previous ones is useless with the new pair and
+    // would be sent to a server that never issued it, so drop it. The access
+    // token stays: it only goes to the MCP server and may still be valid.
+    const previousServer = existingSession?.authorization_server;
+    const newServer = initResult.authorizationServer;
+    const refreshTokenIsStale =
+      initResult.registeredNewClient ||
+      (previousServer != null &&
+        (!issuersMatch(previousServer.issuer, newServer.issuer) ||
+          previousServer.token_endpoint !== newServer.token_endpoint));
+
     await oauthSessionsRepository.upsert({
       mcp_server_uuid: input.mcp_server_uuid,
       client_information: initResult.clientInformation,
       code_verifier: initResult.codeVerifier,
       expected_state: initResult.expectedState,
+      authorization_server: newServer,
+      ...(refreshTokenIsStale &&
+        existingSession?.tokens?.refresh_token && {
+          tokens: { ...existingSession.tokens, refresh_token: undefined },
+        }),
     });
 
     logger.info(
       `[oauth] authorization initiated — server=${input.mcp_server_uuid} ` +
-        `issuer=${initResult.issuer} ` +
+        `issuer=${toLoggableUrl(initResult.issuer)} ` +
         `registered_new_client=${initResult.registeredNewClient} ` +
         `state=${redactToken(initResult.expectedState)}`,
     );

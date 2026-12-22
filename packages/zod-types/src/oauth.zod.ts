@@ -275,6 +275,22 @@ export const StartOAuthAuthorizationResponseSchema = z.union([
   }),
 ]);
 
+// The authorization server a flow was started against, recorded when the
+// authorization begins. Token requests carry secrets (authorization code, PKCE
+// verifier, refresh token, client secret), so they go to this endpoint instead
+// of one re-discovered, or guessed, at the time of the request.
+export const OAuthAuthorizationServerBindingSchema = z.object({
+  issuer: z.string(),
+  token_endpoint: z.string(),
+  token_endpoint_auth_methods_supported: z.array(z.string()).optional(),
+  // RFC 8707 resource indicator sent in the authorization request.
+  resource: z.string().optional(),
+});
+
+export type OAuthAuthorizationServerBinding = z.infer<
+  typeof OAuthAuthorizationServerBindingSchema
+>;
+
 // Repository-specific schemas.
 //
 // `tokens` is typed against UpstreamTokenResponseSchema (RFC 6749 +
@@ -289,6 +305,9 @@ export const OAuthSessionCreateInputSchema = z.object({
   tokens: UpstreamTokenResponseSchema.nullable().optional(),
   code_verifier: z.string().nullable().optional(),
   expected_state: z.string().optional(),
+  // Unlike the fields above, an explicit `null` clears the column.
+  authorization_server:
+    OAuthAuthorizationServerBindingSchema.nullable().optional(),
 });
 
 export const OAuthSessionUpdateInputSchema = z.object({
@@ -297,6 +316,9 @@ export const OAuthSessionUpdateInputSchema = z.object({
   tokens: UpstreamTokenResponseSchema.nullable().optional(),
   code_verifier: z.string().nullable().optional(),
   expected_state: z.string().optional(),
+  // Unlike the fields above, an explicit `null` clears the column.
+  authorization_server:
+    OAuthAuthorizationServerBindingSchema.nullable().optional(),
 });
 
 // Export repository types
@@ -318,6 +340,10 @@ export const DatabaseOAuthSessionSchema = z.object({
   // this column was added, and rows where the exchange already cleared
   // the value, both carry NULL. NEVER serialized to the frontend.
   expected_state: z.string().nullable(),
+  // NULL on rows written before this column existed and on flows the browser
+  // started by itself; those are resolved by strict discovery. NEVER
+  // serialized to the frontend.
+  authorization_server: OAuthAuthorizationServerBindingSchema.nullable(),
   created_at: z.date(),
   updated_at: z.date(),
 });
