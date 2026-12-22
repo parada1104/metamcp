@@ -5,8 +5,8 @@ const nextConfig = {
     proxyTimeout: 1000 * 120,
   },
   async rewrites() {
-    // Use localhost for rewrites since frontend and backend run in the same container
-    const backendUrl = "http://localhost:12009";
+    // Frontend and backend run on the same host, and the backend listens on loopback
+    const backendUrl = "http://127.0.0.1:12009";
 
     return [
       {

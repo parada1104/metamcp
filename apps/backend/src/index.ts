@@ -6,6 +6,7 @@ import mcpProxyRouter from "./routers/mcp-proxy";
 import oauthRouter from "./routers/oauth";
 import publicEndpointsRouter from "./routers/public-metamcp";
 import trpcRouter from "./routers/trpc";
+import { getListenHost } from "./utils/listen-host";
 import logger from "./utils/logger";
 
 const app = express();
@@ -99,8 +100,9 @@ async function start(): Promise<void> {
   // Startup initialization (must run after DB is reachable/migrations are applied, and before listening)
   await initializeOnStartup();
 
-  app.listen(12009, async () => {
-    console.log(`Server is running on port 12009`);
+  const host = getListenHost();
+  app.listen(12009, host, async () => {
+    console.log(`Server is running on ${host}:12009`);
     console.log(`Auth routes available at: http://localhost:12009/api/auth`);
     console.log(
       `Public MetaMCP endpoints available at: http://localhost:12009/metamcp`,

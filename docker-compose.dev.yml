@@ -39,6 +39,9 @@ services:
       APP_URL: ${APP_URL:-http://localhost:12008}
       NEXT_PUBLIC_APP_URL: ${APP_URL:-http://localhost:12008}
       
+      # Port 12009 is published in development; production keeps it on loopback
+      BACKEND_HOST: ${BACKEND_HOST:-0.0.0.0}
+
       # Auth configuration
       BETTER_AUTH_SECRET: ${BETTER_AUTH_SECRET:-your-super-secret-key-change-this-in-production}
       
