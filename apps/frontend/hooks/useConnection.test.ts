@@ -2,6 +2,7 @@ import { ErrorCode, McpError } from "@modelcontextprotocol/sdk/types.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { SESSION_KEYS } from "@/lib/constants";
+import { markAuthorized } from "@/lib/oauth-attempt";
 
 const mockAuth = vi.fn();
 const mockStartAuthorizationMutate = vi.fn();
@@ -260,7 +261,6 @@ describe("handleConnectionAuthError", () => {
   });
 
   describe("rejected and expired tokens", () => {
-    const AUTHORIZED_KEY = `mcp_oauth_authorized_${SERVER_UUID}`;
     const AUTHORIZE_URL = "https://auth.upstream.example/authorize?state=abc";
     const wrapped401 = () =>
       new McpError(ErrorCode.InternalError, "unauthorized", {
@@ -321,7 +321,7 @@ describe("handleConnectionAuthError", () => {
         last = await loadPage(() => false);
         if (fakeWindow.location.href !== AUTHORIZE_URL) break;
         // The provider approves silently and the callback page returns here.
-        storage.set(AUTHORIZED_KEY, "1");
+        markAuthorized(SERVER_UUID);
       }
 
       expect(mockStartAuthorizationMutate).toHaveBeenCalledTimes(1);
@@ -330,6 +330,22 @@ describe("handleConnectionAuthError", () => {
       expect(mockToastError).toHaveBeenCalledTimes(1);
       // One refresh per page load, never a tight loop.
       expect(mockRefreshTokenMutate).toHaveBeenCalledTimes(2);
+    });
+
+    it("authorizes again when the token expires long after the last authorization", async () => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      try {
+        // The connection failed for another reason, so the mark was not cleared.
+        markAuthorized(SERVER_UUID);
+        vi.setSystemTime(Date.now() + 60 * 60 * 1000);
+        await loadPage(() => false);
+      } finally {
+        vi.useRealTimers();
+      }
+
+      expect(mockStartAuthorizationMutate).toHaveBeenCalledTimes(1);
+      expect(fakeWindow.location.href).toBe(AUTHORIZE_URL);
+      expect(mockToastError).not.toHaveBeenCalled();
     });
 
     it("falls back to authorization when the refresh call itself fails", async () => {
