@@ -1,7 +1,8 @@
 import { OAuthClientInformation } from "@modelcontextprotocol/sdk/shared/auth.js";
-import { OAuthClientInfoRequest } from "@repo/zod-types";
+import { DatabaseOAuthSession, OAuthClientInfoRequest } from "@repo/zod-types";
 
 import type { OAuthSessionsRepository } from "../db/repositories/oauth-sessions.repo";
+import { nonEmptyString } from "../lib/oauth-upstream/authorization-init";
 
 // Build the full `oauth_sessions.client_information` jsonb from
 // user-supplied pre-registration fields. `redirect_uris` is derived
@@ -53,6 +54,25 @@ export function resolveRedirectUri(): string {
   return `${appUrl.replace(/\/$/, "")}/fe-oauth/callback`;
 }
 
+// Whether the stored refresh token still belongs with the edited client: same
+// client_id, and token requests still go to the same endpoint. Rotating the
+// secret or changing the scope does not affect that.
+function keepsClientAndTokenEndpoint(
+  session: DatabaseOAuthSession,
+  clientInfo: Record<string, unknown>,
+): boolean {
+  const previous = session.client_information as Record<string, unknown> | null;
+  if (previous?.client_id !== clientInfo.client_id) return false;
+
+  const previousEndpoint = nonEmptyString(previous?.token_endpoint);
+  const newEndpoint = nonEmptyString(clientInfo.token_endpoint);
+  if (!newEndpoint) return !previousEndpoint;
+  return (
+    newEndpoint ===
+    (previousEndpoint ?? session.authorization_server?.token_endpoint)
+  );
+}
+
 // Persist (or wipe) the pre-registered OAuth client information attached to
 // an MCP server. Called after a server upsert when the request includes the
 // optional `oauth_client_info` block.
@@ -66,16 +86,20 @@ export async function persistPreRegisteredOAuthClient(
     resolveRedirectUri(),
   );
 
+  const existing = await repo.findByMcpServerUuid(mcpServerUuid);
+
   // If client_id is absent the section was effectively cleared by the user.
   // Drop any pre-registered session so the SDK falls back to dynamic
   // registration on the next authorize attempt.
   if (!clientInfo) {
-    const existing = await repo.findByMcpServerUuid(mcpServerUuid);
     if (existing) {
       await repo.deleteByMcpServerUuid(mcpServerUuid);
     }
     return;
   }
+
+  const sameGrant =
+    existing !== undefined && keepsClientAndTokenEndpoint(existing, clientInfo);
 
   await repo.upsert({
     mcp_server_uuid: mcpServerUuid,
@@ -83,7 +107,14 @@ export async function persistPreRegisteredOAuthClient(
     // OAuthClientInformation. The underlying jsonb column accepts the full
     // RFC 7591 shape we want to round-trip, so we widen via an explicit cast.
     client_information: clientInfo as unknown as OAuthClientInformation,
-    // Recorded for the previous client and endpoints.
-    authorization_server: null,
+    // The recorded server and the refresh token belong to the previous client.
+    // With the new one, the next refresh would send that token to a server that
+    // never issued it. The access token stays: it only goes to the MCP server.
+    ...(!sameGrant && {
+      authorization_server: null,
+      ...(existing?.tokens?.refresh_token && {
+        tokens: { ...existing.tokens, refresh_token: undefined },
+      }),
+    }),
   });
 }

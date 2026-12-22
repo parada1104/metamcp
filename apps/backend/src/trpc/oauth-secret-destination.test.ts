@@ -360,6 +360,95 @@ describe("OAuth secrets only reach the authorization server", () => {
     expect(posts).toEqual([]);
   });
 
+  describe("when the pre-registered client is edited", () => {
+    const CLIENT = {
+      client_id: "client-a",
+      client_secret: "secret-a",
+      token_endpoint_auth_method: "client_secret_post" as const,
+    };
+    const NEW_ENDPOINT = "https://new-auth.example.org/token";
+
+    const authorizedSession = (tokenEndpoint?: string) => {
+      legacySession({
+        ...CLIENT,
+        ...(tokenEndpoint && { token_endpoint: tokenEndpoint }),
+      });
+      store.session = {
+        ...store.session,
+        authorization_server: {
+          issuer: AS,
+          token_endpoint: AS_METADATA.token_endpoint,
+        },
+      };
+    };
+    const editClient = async (changes: Record<string, string>) => {
+      const { persistPreRegisteredOAuthClient } =
+        await import("./pre-registered-oauth");
+      const { oauthSessionsRepository } = await import("../db/repositories");
+      await persistPreRegisteredOAuthClient(
+        SERVER_UUID,
+        { ...CLIENT, ...changes },
+        oauthSessionsRepository,
+      );
+    };
+
+    it.each([
+      ["another client", undefined, { client_id: "client-b" }],
+      [
+        "another client and endpoint",
+        AS_METADATA.token_endpoint,
+        { client_id: "client-b", token_endpoint: NEW_ENDPOINT },
+      ],
+      [
+        "another endpoint",
+        AS_METADATA.token_endpoint,
+        { token_endpoint: NEW_ENDPOINT },
+      ],
+      [
+        "an endpoint other than the recorded one",
+        undefined,
+        { token_endpoint: NEW_ENDPOINT },
+      ],
+      ["the endpoint removed", "https://old-auth.example.org/token", {}],
+    ])(
+      "does not send the old refresh token with %s",
+      async (_label, previousEndpoint, changes) => {
+        authorizedSession(previousEndpoint);
+        await editClient(changes as Record<string, string>);
+
+        expect(await refresh()).toMatchObject({
+          success: false,
+          error: "no_refresh_token",
+        });
+        expect(posts).toEqual([]);
+        expect(store.session?.authorization_server).toBeNull();
+        // It only goes to the MCP server and may still be valid.
+        expect(store.session?.tokens).toMatchObject({
+          access_token: "AT_legacy",
+        });
+      },
+    );
+
+    it.each([
+      ["the secret", { client_secret: "rotated" }],
+      ["the scope", { scope: "read" }],
+      [
+        "the endpoint, spelled out as recorded",
+        { token_endpoint: AS_METADATA.token_endpoint },
+      ],
+    ])("keeps the session when only %s changes", async (_label, changes) => {
+      authorizedSession();
+      await editClient(changes as Record<string, string>);
+      // The recorded server is still valid, so no discovery is needed.
+      world.prm = () => text(503);
+
+      expect(await refresh()).toMatchObject({ success: true });
+      expect(posts.map((p) => [p.url, p.body.get("refresh_token")])).toEqual([
+        [AS_METADATA.token_endpoint, "RT_legacy"],
+      ]);
+    });
+  });
+
   it("forgets the recorded AS when the browser writes its own flow", async () => {
     await start();
     await (
