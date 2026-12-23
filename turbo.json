@@ -3,6 +3,7 @@
   "ui": "tui",
   "globalEnv": [
     "PORT",
+    "BACKEND_HOST",
     "APP_URL",
     "METAMCP_ADMIN_EMAILS",
     "TRUST_PROXY",
